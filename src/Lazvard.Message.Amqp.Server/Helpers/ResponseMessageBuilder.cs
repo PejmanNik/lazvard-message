@@ -1,7 +1,5 @@
 ﻿using Lazvard.Message.Amqp.Server.Constants;
-using Microsoft.Azure.Amqp;
 using Microsoft.Azure.Amqp.Encoding;
-using Microsoft.Azure.Amqp.Framing;
 
 namespace Lazvard.Message.Amqp.Server.Helpers;
 
@@ -71,9 +69,9 @@ public class ResponseMessageBuilder
             { ManagementConstants.Properties.Message, message.GetMergedPayload() },
         };
 
-        if (message.DeliveryTag.Array is not null && message.DeliveryTag.Array.Length == 16)
+        if (message.TryGetLockToken(out var lockToken))
         {
-            map.Add(ManagementConstants.Properties.LockToken, new Guid(message.DeliveryTag.Array));
+            map.Add(ManagementConstants.Properties.LockToken, lockToken);
         }
 
         return map;

@@ -25,25 +25,25 @@ public class AMQPServerHandler
         }
         else if (!configExists)
         {
-            AnsiConsole.MarkupLine($"[red]Can't find the config file in '{parameters.ConfigPath}'[/]");
+            AnsiConsole.MarkupLine($"[red]Can't find the config file in '{Markup.Escape(configPath)}'[/]");
             AnsiConsole.WriteLine();
-            Environment.Exit(0);
+            Environment.Exit(1);
         }
 
         var config = Configuration.Read(configPath);
         if (!config.IsSuccess)
         {
             AnsiConsole.MarkupLine($"[red]Can't load the config file, Please check the syntax[/]");
-            AnsiConsole.MarkupLine($"[red]Error: {config.Error}[/]");
-            Environment.Exit(0);
+            AnsiConsole.MarkupLine($"[red]Error: {Markup.Escape(config.Error)}[/]");
+            Environment.Exit(1);
         }
 
         if (config.Value.UseHttps)
         {
             if (string.IsNullOrEmpty(config.Value.CertificatePath))
             {
-                AnsiConsole.MarkupLine($"[red]Certificate path is empty, please check the config file, or turn of UseHttps option[/]");
-                Environment.Exit(0);
+                AnsiConsole.MarkupLine($"[red]Certificate path is empty, please check the config file, or turn off the UseHttps option[/]");
+                Environment.Exit(1);
             }
             var certificateResult = CertificateHandler.ReadCertificateFromFile(
                 config.Value.CertificatePath,
@@ -52,9 +52,9 @@ public class AMQPServerHandler
             if (!certificateResult.IsSuccess)
             {
                 AnsiConsole.MarkupLine($"[red]Can't load the certificate. please check the certificate[/]");
-                AnsiConsole.MarkupLine($"[red]Error: {certificateResult.Error}[/]");
+                AnsiConsole.MarkupLine($"[red]Error: {Markup.Escape(certificateResult.Error)}[/]");
 
-                Environment.Exit(0);
+                Environment.Exit(1);
             }
 
             return (config.Value, certificateResult.Value);

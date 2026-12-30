@@ -1,9 +1,5 @@
-﻿using Lazvard.Message.Amqp.Server.Helpers;
-using Microsoft.Azure.Amqp;
-using Microsoft.Azure.Amqp.Framing;
-using Microsoft.Azure.Amqp.Transaction;
+﻿using Microsoft.Azure.Amqp.Transaction;
 using Microsoft.Azure.Amqp.Transport;
-using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 
 namespace Lazvard.Message.Amqp.Server;
@@ -31,7 +27,7 @@ public partial class Broker
         this.brokerSettings = brokerSettings;
         this.amqpSettings = amqpSettings;
         this.nodes = nodes
-            .ToDictionary(x => x.Name, x => x);
+            .ToDictionary(x => x.Name, x => x, StringComparer.OrdinalIgnoreCase);
 
         containerId = $"AmqpBroker-P{Environment.ProcessId}";
         amqpSettings.RuntimeProvider = this;
@@ -45,6 +41,11 @@ public partial class Broker
     public void Stop()
     {
         transportListener.Close();
+
+        foreach (var connection in connections.Values)
+        {
+            connection.SafeClose();
+        }
     }
 
     private void OnAcceptTransport(TransportListener listener, TransportAsyncCallbackArgs args)

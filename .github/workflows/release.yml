@@ -7,19 +7,31 @@ on:
   workflow_dispatch:
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    name: Test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.x"
+      - name: run tests
+        run: dotnet test Lazvard.Message.slnx
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: write
     strategy:
       matrix:
-        rid: [win-x64, win-arm64, linux-x64, linux-arm, osx-x64, osx-arm64]
+        rid: [win-x64, win-arm64, linux-x64, linux-arm, osx-arm64]
     name: Build for ${{ matrix.rid }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "9.x"
+          dotnet-version: "11.x"
 
       - name: publish app for ${{ matrix.rid }}
         run: dotnet publish src/Lazvard.Message.Cli -r ${{ matrix.rid }} -c Release -o ./publish /p:DebugType=None /p:DebugSymbols=false
@@ -48,19 +60,21 @@ jobs:
           draft: true
 
   nuget:
+    needs: test
     runs-on: ubuntu-latest
     name: Nuget Push
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "9.x"
+          dotnet-version: "11.x"
       - name: build app
         run: dotnet build src/Lazvard.Message.Amqp.Server -c Release -o ./publish/
       - name: Nuget Push
         run: dotnet nuget push ./publish/*.nupkg -k ${{ secrets.NUGET_TOKEN }} -s https://api.nuget.org/v3/index.json --skip-duplicate
 
   docker:
+    needs: test
     runs-on: ubuntu-latest
     name: Push Docker image to Docker Hub
     permissions:

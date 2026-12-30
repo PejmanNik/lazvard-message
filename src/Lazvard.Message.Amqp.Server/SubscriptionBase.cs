@@ -1,8 +1,5 @@
-﻿using Lazvard.Message.Amqp.Server.Helpers;
-using Microsoft.Azure.Amqp;
-using Microsoft.Azure.Amqp.Framing;
-using Microsoft.Extensions.Logging;
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 
 namespace Lazvard.Message.Amqp.Server;
 
@@ -17,16 +14,23 @@ public interface ISubscription
 
 public abstract class SubscriptionBase : ISubscription
 {
+    private const int maxProcessThreads = 3;
+
     private readonly CancellationToken stopToken;
-    private readonly AsyncAutoResetEvent emptyConsumerEvent;
+    private readonly AsyncAutoResetEvent creditEvent;
     private readonly ConsumerFactory consumerFactory;
 
-    protected readonly ConcurrentDictionary<string, Consumer> consumers;
+    private readonly ConcurrentDictionary<string, Consumer> consumers;
+    // a snapshot of the consumers, enumerating the dictionary allocates
+    private volatile Consumer[] consumerList = [];
+
     protected readonly IMessageQueue messageQueue;
-    protected readonly TopicSubscriptionConfig config;
+    protected readonly string name;
     protected readonly ILogger logger;
 
-    public string Name => config.Name;
+    protected ReadOnlySpan<Consumer> Consumers => consumerList;
+
+    public string Name { get; }
 
     public SubscriptionBase(
         TopicSubscriptionConfig config,
@@ -35,16 +39,22 @@ public abstract class SubscriptionBase : ISubscription
         ILoggerFactory loggerFactory,
         CancellationToken stopToken)
     {
-        this.config = config;
+        Name = config.Name;
+        name = config.FullName;
         this.stopToken = stopToken;
         this.messageQueue = messageQueue;
         this.consumerFactory = consumerFactory;
 
         logger = loggerFactory.CreateLogger<Subscription>();
         consumers = new(2, 5);
-        emptyConsumerEvent = new();
+        creditEvent = new();
 
-        _ = Task.Run(ProcessIncomingMessages, stopToken);
+        // limit the parallel message processing as this is a simulator
+        // and we only need to deliver messages unordered
+        for (var i = 0; i < maxProcessThreads; i++)
+        {
+            _ = Task.Run(ProcessIncomingMessages, stopToken);
+        }
     }
 
     public bool HasAddress(Address address)
@@ -55,74 +65,89 @@ public abstract class SubscriptionBase : ISubscription
     public void Write(AmqpMessage message)
     {
         var sequenceNumber = messageQueue.Enqueue(message);
-        logger.LogTrace("write message {MessageSeqNo} to subscription {Subscription} channel", 
-            sequenceNumber, config.FullName);
+        Log.MessageWritten(logger, sequenceNumber, name);
     }
+
+    /// <summary>
+    /// The unique id of the consumer in this subscription
+    /// </summary>
+    protected abstract string GetConsumerId(SendingAmqpLink link);
 
     public void OnAttachSendingLink(SendingAmqpLink link)
     {
-        var id = ((Target?)link.Settings.Target)?.Address?.ToString() ?? link.Name;
-        if (id is null)
+        var id = GetConsumerId(link);
+
+        if (!consumers.TryAdd(id, consumerFactory.Create(link, messageQueue, creditEvent.Set)))
         {
-            link.SafeClose(new AmqpException(AmqpErrorCode.InternalError, "The link address is not valid"));
+            link.SafeClose(new AmqpException(AmqpErrorCode.NotAllowed,
+                $"A link with address '{id}' already exists on '{name}'"));
             return;
         }
 
-        if (consumers.TryAdd(id, consumerFactory.Create(link, messageQueue, emptyConsumerEvent.Set)))
+        UpdateConsumerList();
+
+        link.SafeAddClosed((s, e) =>
         {
-            link.Closed += new EventHandler((s, e) =>
-            {
-                logger.LogTrace("close link {Link}", link.Name);
-                consumers.TryRemove(id, out _);
-            });
+            logger.LogTrace("close link {Link}", link.Name);
+            consumers.TryRemove(id, out _);
+            UpdateConsumerList();
+        });
+    }
+
+    private void UpdateConsumerList()
+    {
+        lock (consumers)
+        {
+            consumerList = consumers.Values.ToArray();
         }
     }
 
+    protected bool TryGetConsumer(string id, [NotNullWhen(true)] out Consumer? consumer)
+    {
+        return consumers.TryGetValue(id, out consumer);
+    }
+
+    protected abstract bool CanProcessMessages();
 
     private async Task ProcessIncomingMessages()
     {
-        // limit the parallel message processing as this is a simulator
-        // and we only need to deliver messages unordered
-        var maxProcessThreads = 3;
-        var semaphoreSlim = new SemaphoreSlim(maxProcessThreads, maxProcessThreads);
-
         while (!stopToken.IsCancellationRequested)
         {
+            AmqpMessage? message = null;
             try
             {
-                logger.LogTrace("waiting to receive a message in subscription {Subscription}",
-                    config.FullName);
+                Log.WaitingForMessage(logger, name);
+                message = await messageQueue.DequeueAsync(stopToken);
 
-                // wait for receiving a message
-                var message = await messageQueue.DequeueAsync(stopToken);
-                if (!message.IsSuccess)
+                if (CanProcessMessages())
                 {
+                    ProcessIncomingMessage(message);
                     continue;
                 }
 
-                var activeConsumers = consumers.Values.Where(x => !x.IsDrain);
+                Log.WaitingForConsumer(logger, message.GetSequenceNumber(), name);
 
-                if (!activeConsumers.Any())
+                // put it back, an older message can be released while waiting for an active consumer
+                messageQueue.TryReEnqueue(message);
+                while (!CanProcessMessages())
                 {
-                    logger.LogTrace("no consumers to deliver the message {MessageSeqNo} in subscription {Subscription}, waiting...",
-                        message.Value.GetTraceId(), config.FullName);
-
-                    // wait for a active consumer
-                    await emptyConsumerEvent.WaitAsync(stopToken);
+                    await creditEvent.WaitAsync(stopToken);
                 }
 
-                await semaphoreSlim.WaitAsync();
-                _ = Task.Run(
-                    () => ProcessIncomingMessage(message.Value, stopToken), stopToken)
-                    .ContinueWith(t => semaphoreSlim.Release()
-                );
+                // the event releases only one thread, but there can be enough credits for the others too
+                creditEvent.Set();
+            }
+            catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
+            {
+                return;
             }
             catch (Exception ex)
             {
-                logger.LogError(ex, "Process incoming messages failed with exception");
+                logger.LogError(ex, "Process message {MessageSeqNo} in subscription {Subscription} failed with exception",
+                    message?.GetSequenceNumber(), name);
             }
         }
     }
 
-    protected abstract void ProcessIncomingMessage(AmqpMessage message, CancellationToken stopToken);
+    protected abstract void ProcessIncomingMessage(AmqpMessage message);
 }

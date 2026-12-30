@@ -1,7 +1,4 @@
-﻿using Lazvard.Message.Amqp.Server.Helpers;
-using System.Collections.Concurrent;
-
-namespace Lazvard.Message.Amqp.Server;
+﻿namespace Lazvard.Message.Amqp.Server;
 
 interface IExpirationList
 {
@@ -12,95 +9,133 @@ interface IExpirationList
     Result<BrokerMessage> TryRemove(Guid lockToken, string holderLink);
 }
 
+/// <summary>
+/// Keeps the locked messages and reports each of them once, when its lock is expired.
+/// An expired message can't be read or removed, even if it is not reported yet.
+/// </summary>
 public class ExpirationList : IExpirationList
 {
-    private readonly TimeSpan expirationTime;
+    private static readonly TimeSpan maxDelay = TimeSpan.FromDays(1);
+
+    private readonly Lock syncLock = new();
+    private readonly Dictionary<(Guid, string), BrokerMessage> items = [];
+    // can have stale entries for the removed or renewed messages, they are ignored when they are due
+    private readonly PriorityQueue<(Guid, string), DateTime> expirations = new();
+    private readonly Action<BrokerMessage> onExpiration;
+    private readonly TimeProvider timeProvider;
+    private readonly ITimer timer;
     private readonly CancellationToken stopToken;
 
-    private readonly ConcurrentDictionary<string, BrokerMessage> items;
-    private volatile TaskCompletionSource<bool> cleanupSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly Action<BrokerMessage> onExpiration;
-
-    public ExpirationList(
-        TimeSpan expirationTime,
-        Action<BrokerMessage> onExpiration,
-        CancellationToken stopToken)
+    public ExpirationList(Action<BrokerMessage> onExpiration, TimeProvider timeProvider, CancellationToken stopToken)
     {
-        items = new();
-        cleanupSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        this.expirationTime = expirationTime;
         this.onExpiration = onExpiration;
+        this.timeProvider = timeProvider;
         this.stopToken = stopToken;
 
-        _ = CheckExpirationAsync();
+        timer = timeProvider.CreateTimer(
+            _ => ReportExpiredItems(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        stopToken.Register(timer.Dispose);
     }
 
-    public int Count => items.Count;
-
-
-
-    private async Task CheckExpirationAsync()
+    public int Count
     {
-        while (!stopToken.IsCancellationRequested)
+        get
         {
-            try
-            {
-                await cleanupSource.Task;
-                await Task.Delay(expirationTime, stopToken);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-
-            foreach (var item in items.ToArray())
-            {
-                if (item.Value.LockedUntil <= DateTime.UtcNow)
-                {
-                    items.TryRemove(item.Key, out _);
-                    onExpiration(item.Value);
-                }
-            }
-
-            if (items.IsEmpty)
-            {
-                cleanupSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            }
+            lock (syncLock) return items.Count;
         }
     }
 
     public bool TryAdd(BrokerMessage message)
     {
-        if (items.TryAdd($"{message.LockToken}#{message.LockHolderLink}", message))
+        var key = (message.LockToken, message.LockHolderLink);
+
+        lock (syncLock)
         {
-            cleanupSource.TrySetResult(true);
+            if (!items.TryAdd(key, message))
+            {
+                return false;
+            }
+
+            var isEarliest = !expirations.TryPeek(out _, out var earliest) || message.LockedUntil < earliest;
+            expirations.Enqueue(key, message.LockedUntil);
+
+            if (isEarliest)
+            {
+                ScheduleNextCheck();
+            }
+
             return true;
         }
-
-        return false;
     }
 
     public Result<BrokerMessage> TryGet(Guid lockToken, string holderLink)
     {
-        if (items.TryGetValue(BuildKey(lockToken, holderLink), out var message))
+        lock (syncLock)
         {
-            return message;
-        }
+            if (items.TryGetValue((lockToken, holderLink), out var message) && !IsExpired(message))
+            {
+                return message;
+            }
 
-        return Result.Fail();
+            return Result.Fail();
+        }
     }
 
     public Result<BrokerMessage> TryRemove(Guid lockToken, string holderLink)
     {
-        if (items.TryRemove(BuildKey(lockToken, holderLink), out var message))
+        lock (syncLock)
         {
+            var message = TryGet(lockToken, holderLink);
+            if (message.IsSuccess)
+            {
+                items.Remove((lockToken, holderLink));
+            }
+
             return message;
         }
-
-        return Result.Fail();
     }
 
-    private static string BuildKey(Guid lockToken, string holderLink)
-        => $"{lockToken}#{holderLink}";
+    private DateTime UtcNow => timeProvider.GetUtcNow().UtcDateTime;
+
+    private bool IsExpired(BrokerMessage message) => message.LockedUntil <= UtcNow;
+
+    private void ReportExpiredItems()
+    {
+        var expiredItems = new List<BrokerMessage>();
+
+        lock (syncLock)
+        {
+            while (expirations.TryPeek(out var key, out var expiration) && expiration <= UtcNow)
+            {
+                expirations.Dequeue();
+
+                if (items.TryGetValue(key, out var message) && IsExpired(message))
+                {
+                    items.Remove(key);
+                    expiredItems.Add(message);
+                }
+            }
+
+            ScheduleNextCheck();
+        }
+
+        // the items are already removed, so nobody else can settle them
+        foreach (var item in expiredItems)
+        {
+            onExpiration(item);
+        }
+    }
+
+    private void ScheduleNextCheck()
+    {
+        if (stopToken.IsCancellationRequested || !expirations.TryPeek(out _, out var earliest))
+        {
+            return;
+        }
+
+        var delay = Math.Ceiling((earliest - UtcNow).TotalMilliseconds);
+        timer.Change(
+            TimeSpan.FromMilliseconds(Math.Clamp(delay, 1, maxDelay.TotalMilliseconds)),
+            Timeout.InfiniteTimeSpan);
+    }
 }

@@ -1,5 +1,4 @@
 ﻿using Iso8601DurationHelper;
-using Microsoft.Azure.Amqp;
 
 namespace Lazvard.Message.Amqp.Server;
 

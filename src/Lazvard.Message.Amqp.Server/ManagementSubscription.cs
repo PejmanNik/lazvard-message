@@ -1,7 +1,5 @@
 ﻿using Lazvard.Message.Amqp.Server.Constants;
-using Lazvard.Message.Amqp.Server.Helpers;
-using Microsoft.Azure.Amqp;
-using Microsoft.Extensions.Logging;
+using Microsoft.Azure.Amqp.Encoding;
 
 namespace Lazvard.Message.Amqp.Server;
 
@@ -21,16 +19,38 @@ public sealed class ManagementSubscription : SubscriptionBase
         this.subjectMessageQueue = subjectMessageQueue;
     }
 
-    protected override void ProcessIncomingMessage(AmqpMessage message, CancellationToken stopToken)
-    {
-        if (!message.GetAppProperties(ManagementConstants.Request.Operation, out var operation))
-        {
-            logger.LogWarning("can't parse the management message");
-            DeliverArgumentErrorResponse(message, "required `operation` parameters is missing");
-            return;
-        }
+    // the replies are sent to the link with this address
+    protected override string GetConsumerId(SendingAmqpLink link) =>
+        (link.Settings.Target as Target)?.Address?.ToString() ?? link.Name;
 
-        ProcessOperation(operation, message);
+    // the reply can be sent without waiting for the credit
+    protected override bool CanProcessMessages() => true;
+
+    protected override void ProcessIncomingMessage(AmqpMessage message)
+    {
+        // a request is processed only once
+        messageQueue.TryRemove(message);
+        message = message.CreateReadableCopy();
+
+        try
+        {
+            if (!message.GetAppProperties(ManagementConstants.Request.Operation, out var operation))
+            {
+                logger.LogWarning("can't parse the management message");
+                DeliverArgumentErrorResponse(message, "required `operation` parameters is missing");
+                return;
+            }
+
+            ProcessOperation(operation, message);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "error in processing the management message {MessageSeqNo}", message.GetSequenceNumber());
+            DeliverMessage(ResponseMessageBuilder.Failed(AmqpResponseStatusCode.InternalServerError)
+                .WithError(AmqpErrorCode.InternalError, ex.Message)
+                .ReplyTo(message)
+                .Build());
+        }
     }
 
     private void ProcessOperation(string operation, AmqpMessage message)
@@ -57,15 +77,15 @@ public sealed class ManagementSubscription : SubscriptionBase
         }
     }
 
-    private bool TryHandleDisposition(string status, Guid lockToken, string linkName)
+    private bool TryHandleDisposition(string status, Guid lockToken, string linkName, AmqpMap? properties)
     {
         return status switch
         {
             ManagementConstants.DispositionStatus.Completed => subjectMessageQueue.TryRemove(lockToken, linkName),
-            ManagementConstants.DispositionStatus.Suspended => subjectMessageQueue.TryDeadletter(lockToken, linkName),
-            ManagementConstants.DispositionStatus.Abandoned => subjectMessageQueue.TryRelease(lockToken, linkName),
-            ManagementConstants.DispositionStatus.Defered => subjectMessageQueue.TryDefer(lockToken, linkName),
-            _ => false,
+            ManagementConstants.DispositionStatus.Suspended => subjectMessageQueue.TryDeadletter(lockToken, linkName, properties),
+            ManagementConstants.DispositionStatus.Abandoned => subjectMessageQueue.TryRelease(lockToken, linkName, properties),
+            ManagementConstants.DispositionStatus.Defered => subjectMessageQueue.TryDefer(lockToken, linkName, properties),
+            _ => throw new ArgumentException($"The disposition status `{status}` is invalid.")
         };
     }
 
@@ -82,16 +102,32 @@ public sealed class ManagementSubscription : SubscriptionBase
             return;
         }
 
+        var properties = DeadLetterProperties.AddTo(
+            message.ReadAsMap<AmqpMap>(ManagementConstants.Properties.PropertiesToModify).Value,
+            message.ReadAsMap<string>(ManagementConstants.Properties.DeadLetterReason).Value,
+            message.ReadAsMap<string>(ManagementConstants.Properties.DeadLetterDescription).Value);
+
+        // don't settle any of the messages if one of the locks is lost
+        var isSettled = true;
         foreach (var lockToken in lockTokens.Value)
         {
-            TryHandleDisposition(status.Value, lockToken, linkName);
+            isSettled &= subjectMessageQueue.IsLocked(lockToken, linkName);
         }
 
-        var reply = ResponseMessageBuilder.Success()
-           .ReplyTo(message)
-           .Build();
+        foreach (var lockToken in isSettled ? lockTokens.Value : [])
+        {
+            isSettled &= TryHandleDisposition(status.Value, lockToken, linkName, properties);
+        }
 
-        DeliverMessage(reply);
+        if (!isSettled)
+        {
+            DeliverLockLostResponse(message);
+            return;
+        }
+
+        DeliverMessage(ResponseMessageBuilder.Success()
+           .ReplyTo(message)
+           .Build());
     }
 
     private void ReceiveBySequenceNumber(AmqpMessage message)
@@ -101,17 +137,20 @@ public sealed class ManagementSubscription : SubscriptionBase
         var hasLinkName = message.GetAppProperties(ManagementConstants.Request.AssociatedLinkName, out var linkName);
         //var sessionId = ReadFromMap<string>(message, ManagementConstants.Properties.SessionId);
 
+        var isReceiveAndDelete = (SettleMode)settleMode.Value == SettleMode.SettleOnSend;
         if (!sequenceNumbers.IsSuccess
             || !settleMode.IsSuccess
-            || (!hasLinkName && (SettleMode)settleMode.Value == SettleMode.SettleOnReceive))
+            || (!hasLinkName && !isReceiveAndDelete))
         {
             DeliverArgumentErrorResponse(message, "required parameters is missing");
             return;
         }
 
-        var deferredMessages = subjectMessageQueue.GetDeferredMessages(sequenceNumbers.Value);
-        var messages = SettleMessages(deferredMessages, linkName, (SettleMode)settleMode.Value).ToArray();
-        if (messages.Count() != sequenceNumbers.Value.Length)
+        var messages = isReceiveAndDelete
+            ? subjectMessageQueue.TryRemoveDeferred(sequenceNumbers.Value)
+            : subjectMessageQueue.TryLockDeferred(sequenceNumbers.Value, linkName!);
+
+        if (!messages.IsSuccess)
         {
             DeliverMessage(ResponseMessageBuilder.Failed(AmqpResponseStatusCode.BadRequest)
                 .WithError(ManagementConstants.Errors.MessageNotFoundError, "can not find messages or messages are not deferred")
@@ -120,33 +159,10 @@ public sealed class ManagementSubscription : SubscriptionBase
             return;
         }
 
-        var reply = ResponseMessageBuilder.Success()
-            .WithMessages(messages)
+        DeliverMessage(ResponseMessageBuilder.Success()
+            .WithMessages(messages.Value)
             .ReplyTo(message)
-            .Build();
-
-        DeliverMessage(reply);
-    }
-
-    private IEnumerable<AmqpMessage> SettleMessages(
-        IEnumerable<AmqpMessage> messages,
-        string? linkName,
-        SettleMode settleMode)
-    {
-        foreach (var message in messages)
-        {
-            if (settleMode == SettleMode.SettleOnSend && subjectMessageQueue.TryRemove(message))
-            {
-                yield return message;
-            }
-            else if (settleMode == SettleMode.SettleOnReceive && linkName is not null)
-            {
-                var lockResult = subjectMessageQueue.TryLock(message, linkName);
-
-                if (lockResult.IsSuccess)
-                    yield return lockResult.Value;
-            }
-        }
+            .Build());
     }
 
     private void PeekMessages(AmqpMessage message)
@@ -176,79 +192,56 @@ public sealed class ManagementSubscription : SubscriptionBase
             .Build());
     }
 
+    private void DeliverLockLostResponse(AmqpMessage message)
+    {
+        DeliverMessage(ResponseMessageBuilder.Failed(AmqpResponseStatusCode.Gone)
+            .WithError(ManagementConstants.Errors.MessageLockLostError, "The lock supplied is invalid. Either the lock expired, or the message has already been removed from the queue, or was received by a different receiver instance.")
+            .ReplyTo(message)
+            .Build());
+    }
+
     private void RenewLock(AmqpMessage message)
     {
-        var (isMessageParsed, lockTokens) = message.ReadAsMap<Guid[]>(ManagementConstants.Properties.LockTokens);
+        var lockTokens = message.ReadAsMap<Guid[]>(ManagementConstants.Properties.LockTokens);
 
         if (!message.GetAppProperties(ManagementConstants.Request.AssociatedLinkName, out var linkName)
-            || !isMessageParsed)
+            || !lockTokens.IsSuccess
+            || lockTokens.Value.Length == 0)
         {
             DeliverArgumentErrorResponse(message, "required parameters is missing");
             return;
         }
 
+        logger.LogTrace("renewing lock with tokens {LockTokens} in link {Link}", lockTokens.Value, linkName);
 
-        logger.LogTrace("renewing lock with token {LockToken} in link {Link}", lockTokens, linkName);
-
-        var (isLockRenewed, lockedUntil) = subjectMessageQueue.TryRenewLock(lockTokens[0], linkName);
-        if (isLockRenewed)
-        {
-            logger.LogTrace("lock with token {LockToken} in link {Link} renewed", lockTokens, linkName);
-
-            var reply = ResponseMessageBuilder.Success()
-                .WithProperty(ManagementConstants.Properties.Expirations, new[] { lockedUntil })
-                .ReplyTo(message)
-                .Build();
-
-            DeliverMessage(reply);
-        }
-        else
+        var lockedUntil = subjectMessageQueue.TryRenewLocks(lockTokens.Value, linkName);
+        if (!lockedUntil.IsSuccess)
         {
             logger.LogTrace("renewing lock in link {Link} failed", linkName);
-
-            var reply = ResponseMessageBuilder.Failed(AmqpResponseStatusCode.Forbidden)
-                .WithError(ManagementConstants.Errors.MessageLockLostError, "The lock supplied is invalid. Either the lock expired, or the message has already been removed from the queue, or was received by a different receiver instance.")
-                .ReplyTo(message)
-                .Build();
-
-            DeliverMessage(reply);
+            DeliverLockLostResponse(message);
+            return;
         }
+
+        // one expiration for each lock
+        DeliverMessage(ResponseMessageBuilder.Success()
+            .WithProperty(ManagementConstants.Properties.Expirations,
+                Enumerable.Repeat(lockedUntil.Value, lockTokens.Value.Length).ToArray())
+            .ReplyTo(message)
+            .Build());
     }
 
     private void DeliverMessage(AmqpMessage message)
     {
-        var consumer = GetTargetConsumer(message);
-        if (consumer.IsSuccess)
+        var replyTo = message.Properties.To?.ToString() ?? "";
+
+        if (!TryGetConsumer(replyTo, out var consumer))
         {
-            var delivered = consumer.Value.TryToDeliver(message);
-
-            logger.LogTrace("delivering message {MessageSeqNo} in subscription {Subscription} to consumer {Link} was {Status}",
-             message.GetSequenceNumber(), config.FullName, consumer.Value.LinkName, delivered ? "Successful" : "Failed");
-
-            if (delivered) return;
+            logger.LogError("can't find the reply link {ReplyTo} in subscription {Subscription}", replyTo, name);
+            return;
         }
 
-        logger.LogError("delivering message {MessageSeqNo} in subscription {Subscription} Failed",
-            message.GetSequenceNumber(), config.FullName);
-    }
-
-    private Result<Consumer> GetTargetConsumer(AmqpMessage message)
-    {
-        if (message.Properties?.To != null)
-        {
-            if (consumers.TryGetValue(message.Properties.To.ToString() ?? "", out var consumer) && !consumer.IsDrain)
-            {
-                return consumer;
-            }
-
-            logger.LogError("the message {MessageSeqNo} receiver {Receiver} is drain",
-                  message.GetTraceId(), message.Properties?.To);
-        }
-        else
-        {
-            logger.LogError("the message {MessageSeqNo} receiver is not specified", message.GetTraceId());
-        }
-
-        return Result.Fail();
+        consumer.SendResponse(message);
+        logger.LogTrace("delivered management response to {Link} in subscription {Subscription}",
+            consumer.LinkName, name);
     }
 }

@@ -1,7 +1,4 @@
-﻿using Microsoft.Azure.Amqp;
-using Microsoft.Extensions.Logging;
-
-namespace Lazvard.Message.Amqp.Server;
+﻿namespace Lazvard.Message.Amqp.Server;
 
 public class ConsumerFactory
 {
@@ -12,8 +9,8 @@ public class ConsumerFactory
         this.loggerFactory = loggerFactory;
     }
 
-    public Consumer Create(SendingAmqpLink link, IMessageQueue messageQueue, Action runDeliverMessages)
+    public Consumer Create(SendingAmqpLink link, IMessageQueue messageQueue, Action onCreditAvailable)
     {
-        return new Consumer(link, messageQueue, runDeliverMessages, loggerFactory);
+        return new Consumer(link, messageQueue, onCreditAvailable, loggerFactory);
     }
 }

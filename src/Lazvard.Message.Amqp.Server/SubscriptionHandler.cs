@@ -1,8 +1,4 @@
 ﻿using Lazvard.Message.Amqp.Server.Constants;
-using Lazvard.Message.Amqp.Server.Helpers;
-using Microsoft.Azure.Amqp;
-using Microsoft.Azure.Amqp.Framing;
-using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 
 namespace Lazvard.Message.Amqp.Server;
@@ -10,7 +6,6 @@ namespace Lazvard.Message.Amqp.Server;
 public class SubscriptionHandler
 {
     readonly ConcurrentDictionary<string, ISubscription> subscriptions;
-    readonly ConcurrentDictionary<string, ISubscription> subscriptionLinks;
 
     private readonly ILogger logger;
 
@@ -18,25 +13,26 @@ public class SubscriptionHandler
         IEnumerable<ISubscription> subscriptions,
         ILoggerFactory loggerFactory)
     {
-        subscriptionLinks = new(2, 2);
         this.subscriptions = new(
             subscriptions
                 .Select(s => KeyValuePair.Create(s.Name.ToLowerInvariant(), s))
         );
 
+        MessageSubscriptions = this.subscriptions.Values
+            .Where(x => !x.Name.EndsWith(SubscriptionConstants.Management))
+            .Where(x => !x.Name.EndsWith(SubscriptionConstants.DeadletterQueue))
+            .ToArray();
+
         logger = loggerFactory.CreateLogger<SubscriptionHandler>();
     }
 
-    public IEnumerable<ISubscription> GetMessageSubscription() =>
-        subscriptions
-        .Where(x => !x.Value.Name.EndsWith(SubscriptionConstants.Management))
-        .Where(x => !x.Value.Name.EndsWith(SubscriptionConstants.DeadletterQueue))
-        .Select(x => x.Value);
+    /// <summary>
+    /// The subscriptions that receive the published messages
+    /// </summary>
+    public ISubscription[] MessageSubscriptions { get; }
 
-    public ISubscription? GetSubscriptionByAddress(Address address) =>
-        subscriptions
-            .FirstOrDefault(x => x.Value.HasAddress(address))
-            .Value;
+    public ISubscription? GetSubscription(Address address) =>
+        subscriptions.GetValueOrDefault(AddressParser.Parse(address).Subscription.ToLowerInvariant());
 
     public void OnAttachSendingLink(SendingAmqpLink link)
     {
@@ -52,22 +48,14 @@ public class SubscriptionHandler
             return;
         }
 
-        var subscriptionName = AddressParser.Parse(address).Subscription?.ToLowerInvariant() ?? "";
-
-        if (!subscriptions.ContainsKey(subscriptionName))
+        var subscription = GetSubscription(address);
+        if (subscription is null)
         {
-            logger.LogWarning("can not find the subscription {SubscriptionName}", subscriptionName);
+            logger.LogWarning("can not find the subscription {Address}", address);
             link.SafeClose(new AmqpException(AmqpErrorCode.InternalError, "Can not find the subscription."));
             return;
         }
 
-        // in order to avoid race conditions, ContainsKey can return false 
-        // for two parallel thread
-        if (subscriptions.TryGetValue(subscriptionName, out var subscription))
-        {
-
-            subscription.OnAttachSendingLink(link);
-            subscriptionLinks.TryAdd(link.Name, subscription);
-        }
+        subscription.OnAttachSendingLink(link);
     }
 }

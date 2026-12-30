@@ -1,54 +1,72 @@
-﻿using Lazvard.Message.Amqp.Server.Helpers;
-using Microsoft.Azure.Amqp;
+﻿namespace Lazvard.Message.Amqp.Server;
 
-namespace Lazvard.Message.Amqp.Server;
-
-public record class BrokerMessage
+/// <summary>
+/// The state of a message in a queue. It's not thread-safe, the queue that owns it is responsible for the synchronization
+/// </summary>
+public sealed class BrokerMessage
 {
     public AmqpMessage Message { get; }
-    public bool IsDeferred { get; init; }
-    public bool IsLocked { get; init; }
-    public DateTime LockedUntil { get; init; }
-    public Guid LockToken { get; init; }
-    public string LockHolderLink { get; init; }
+    public long SequenceNumber { get; }
+    public bool IsDeferred { get; private set; }
+    public bool IsLocked { get; private set; }
+    public DateTime LockedUntil { get; private set; }
+    public Guid LockToken { get; private set; }
+    public string LockHolderLink { get; private set; } = "";
 
-    public string TraceId => Message.GetTraceId();
+    // the queue keeps the messages in a linked list, so it doesn't need to allocate a node for each of them
+    internal BrokerMessage? Previous { get; set; }
+    internal BrokerMessage? Next { get; set; }
+    internal bool IsAvailable { get; set; }
 
-    public BrokerMessage(AmqpMessage message)
+    public BrokerMessage(AmqpMessage message, long sequenceNumber = 0)
     {
         Message = message;
-        LockHolderLink = "";
+        SequenceNumber = sequenceNumber;
     }
 
     public BrokerMessage Defer()
     {
-        AssertStatus(x => x.IsLocked);
+        AssertIsLocked(true);
+        Unlock();
+        IsDeferred = true;
 
-        return this with { IsDeferred = true, IsLocked = false };
+        return this;
     }
 
     public BrokerMessage Lock(Guid lockToken, DateTime lockedUntil, string lockHolderLink)
     {
-        AssertStatus(x => !x.IsLocked);
-        return this with { IsLocked = true, LockedUntil = lockedUntil, LockToken = lockToken, LockHolderLink = lockHolderLink };
+        AssertIsLocked(false);
+        IsLocked = true;
+        LockedUntil = lockedUntil;
+        LockToken = lockToken;
+        LockHolderLink = lockHolderLink;
+
+        return this;
     }
 
     public BrokerMessage RenewLock(DateTime lockedUntil)
     {
-        AssertStatus(x => x.IsLocked);
-        return this with { LockedUntil = lockedUntil };
+        AssertIsLocked(true);
+        LockedUntil = lockedUntil;
+
+        return this;
     }
 
     public BrokerMessage Unlock()
     {
-        return this with { IsLocked = false, LockedUntil = default, LockToken = default, LockHolderLink = "" };
+        IsLocked = false;
+        LockedUntil = default;
+        LockToken = default;
+        LockHolderLink = "";
+
+        return this;
     }
 
-    public void AssertStatus(Func<BrokerMessage, bool> assert)
+    private void AssertIsLocked(bool isLocked)
     {
-        if (!assert(this))
+        if (IsLocked != isLocked)
         {
-            throw new InvalidOperationException($"The message {TraceId} status is invalid.");
+            throw new InvalidOperationException($"The message {SequenceNumber} status is invalid.");
         }
     }
 }

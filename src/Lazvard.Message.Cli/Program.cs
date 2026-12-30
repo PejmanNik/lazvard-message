@@ -1,13 +1,6 @@
 ﻿using Lazvard.Message.Cli;
-using Microsoft.Extensions.Logging;
 using Spectre.Console;
 
-
-using var loggerFactory = LoggerFactory.Create(builder =>
-{
-    builder.SetMinimumLevel(LogLevel.Trace);
-    builder.AddConsole();
-});
 
 AnsiConsole.Write(
     new FigletText("Lajvard")
@@ -19,4 +12,8 @@ AnsiConsole.Write(new Rule());
 AnsiConsole.WriteLine("");
 
 
-return await CommandHandler.Handle(args, loggerFactory);
+return await CommandHandler.Handle(args, logLevel => LoggerFactory.Create(builder =>
+{
+    builder.SetMinimumLevel(logLevel);
+    builder.AddConsole();
+}));

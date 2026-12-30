@@ -14,7 +14,7 @@ podman run -p 5671:5671 -v ./config:/App/config pejmann/lazvard-message
 
 ### Manual Build
 
-You need to have .NET 8 installed on your operating system to run this project. You can download it from [here](https://dotnet.microsoft.com/en-us/download).
+You need to have .NET 11 installed on your operating system to run this project. You can download it from [here](https://dotnet.microsoft.com/en-us/download).
 
 
 Since this application is not signed, you may encounter issues running it. The simplest way to run the project is to clone and build it on your operating system:
@@ -33,6 +33,15 @@ wget -O ./lazvard.zip https://github.com/PejmanNik/lazvard-message/releases/down
 The application will create a default config file if it's not found on the first run. This config file is in TOML format. Before running Lazvard, you need to define all the queues, topics, and subscriptions in the config file. 
 
 The new Azure SDK supports HTTP transport for local emulators, so HTTPS is no longer required.if you prefer to use HTTPS, you can set `UseHttps` to true in the configuration file. Enabling `UseHttps` requires to have a valid and trusted X.509 certificate (PFX - PKCS #12). You will also need to specify the certificate path and password in the configuration.
+
+With `UseHttps`, remove `UseDevelopmentEmulator=true` from the connection string, as it turns off TLS in the client. The Azure SDK ignores the port of a secure endpoint, so if you don't use the default port (5671), set the `CustomEndpointAddress` client option too.
+
+The log level is `Information` by default. To log every message, for example to debug a problem, set it in the configuration file and restart Lazvard:
+
+```toml
+[Server]
+LogLevel = "Trace" # Trace, Debug, Information, Warning, Error, Critical or None
+```
 
 It's important to note that Lazvard is stateless, meaning that once you close it, all messages and information will be lost.
 

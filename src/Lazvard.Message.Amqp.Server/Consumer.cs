@@ -1,94 +1,102 @@
 ﻿using Lazvard.Message.Amqp.Server.Constants;
-using Lazvard.Message.Amqp.Server.Helpers;
-using Microsoft.Azure.Amqp;
-using Microsoft.Azure.Amqp.Framing;
-using Microsoft.Extensions.Logging;
 
 namespace Lazvard.Message.Amqp.Server;
 
+public enum DeliveryResult
+{
+    Delivered,
+    /// <summary>
+    /// The message is still available and can be delivered to another consumer
+    /// </summary>
+    NoCredit,
+    /// <summary>
+    /// The message is removed or locked in the meantime
+    /// </summary>
+    MessageNotAvailable,
+}
+
 public sealed class Consumer
 {
+    private readonly Lock syncLock = new();
     private readonly ILogger<Consumer> logger;
     private readonly SendingAmqpLink link;
     private readonly IMessageQueue messageQueue;
-    private readonly Action runDeliverMessages;
+    private readonly Action onCreditAvailable;
 
-    private SettleMode settleType => link.Settings.SettleType;
+    private bool isReceiveAndDelete => link.Settings.SettleType == SettleMode.SettleOnSend;
 
     // the offset to last received message
     private uint deliveryTag;
-    private uint credit;
 
-    public bool IsDrain { get; private set; }
+    /// <summary>
+    /// The link keeps track of the credits, it consumes one for each sent message
+    /// </summary>
+    public bool HasCredit => link.LinkCredit > 0 && !link.IsClosing();
     public int ReceivedMessages { get; private set; }
     public string LinkName => link.Name;
 
     public Consumer(
         SendingAmqpLink link,
         IMessageQueue messageQueue,
-        Action runDeliverMessages,
+        Action onCreditAvailable,
         ILoggerFactory loggerFactory)
     {
-        IsDrain = true;
-
         logger = loggerFactory.CreateLogger<Consumer>();
         this.link = link;
         this.messageQueue = messageQueue;
-        this.runDeliverMessages = runDeliverMessages;
+        this.onCreditAvailable = onCreditAvailable;
         this.link.RegisterCreditListener(OnCredit);
         this.link.RegisterDispositionListener(OnDisposition);
     }
 
     private void OnDisposition(Delivery delivery)
     {
-        ProcessDisposition(delivery);
+        try
+        {
+            ProcessDisposition(delivery);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "error in processing the disposition in {Link}", LinkName);
+            link.DisposeDelivery(delivery, false, new Rejected
+            {
+                Error = new Error { Condition = AmqpErrorCode.InternalError, Description = ex.Message }
+            });
+        }
     }
 
-    private bool TryDisposeMessage(Guid lockToken, DeliveryState state)
+    private bool TryDisposeMessage(Guid lockToken, DeliveryState state) => state switch
     {
-        if (state.DescriptorCode == Accepted.Code)
-        {
-            return messageQueue.TryRemove(lockToken, link.Name);
-        }
-        if (state.DescriptorCode == Rejected.Code)
-        {
-            return messageQueue.TryDeadletter(lockToken, link.Name);
-        }
-        if (state.DescriptorCode == Modified.Code && state is Modified modified)
-        {
-            if (modified.UndeliverableHere == true)
-            {
-                // Defer
-                return messageQueue.TryDefer(lockToken, link.Name);
-            }
-            else
-            {
-                // Abandon
-                return messageQueue.TryRelease(lockToken, link.Name);
-            }
-        }
-
-        return false;
-    }
+        Accepted => messageQueue.TryRemove(lockToken, link.Name),
+        // the reason, the description and the modified properties are in the error info
+        Rejected rejected => messageQueue.TryDeadletter(lockToken, link.Name, rejected.Error?.Info),
+        Modified { UndeliverableHere: true } modified =>
+            messageQueue.TryDefer(lockToken, link.Name, modified.MessageAnnotations),
+        Modified modified =>
+            messageQueue.TryRelease(lockToken, link.Name, modified.MessageAnnotations),
+        _ => false,
+    };
 
     private void ProcessDisposition(Delivery delivery)
     {
-        if (delivery.DeliveryTag.Array is null || delivery.DeliveryTag.Array.Length != 16)
+        // the library reports the messages that are settled by sending them, there is nothing left to do
+        if (isReceiveAndDelete)
         {
-            logger.LogWarning("invalid delivery tag received in disposition {DeliveryTag}", delivery.DeliveryTag);
-            link.DisposeDelivery(delivery, true, new Accepted());
             return;
         }
 
-        var lockToken = new Guid(delivery.DeliveryTag.Array);
-        logger.LogTrace("process delivery tag in disposition {DeliveryTag} with status {State}",
-            lockToken, delivery.State.DescriptorName);
+        if (!delivery.TryGetLockToken(out var lockToken))
+        {
+            logger.LogWarning("invalid delivery tag received in disposition {DeliveryTag}", delivery.DeliveryTag);
+            link.DisposeDelivery(delivery, true, AmqpConstants.AcceptedOutcome);
+            return;
+        }
 
+        Log.ProcessingDisposition(logger, lockToken, delivery.State.DescriptorName.Value);
 
         if (!TryDisposeMessage(lockToken, delivery.State))
         {
-            logger.LogTrace("process delivery tag in disposition {DeliveryTag} was failed",
-                lockToken);
+            Log.DispositionProcessed(logger, lockToken, "failed");
 
             var state = new Rejected
             {
@@ -99,26 +107,15 @@ public sealed class Consumer
             return;
         }
 
-        logger.LogTrace("process delivery tag in disposition {DeliveryTag} was successful",
-            lockToken);
+        Log.DispositionProcessed(logger, lockToken, "successful");
 
-        link.DisposeDelivery(delivery, true, new Accepted());
+        link.DisposeDelivery(delivery, true, AmqpConstants.AcceptedOutcome);
     }
 
     private void OnCredit(uint credit, bool drain, ArraySegment<byte> txnId)
     {
-        logger.LogTrace("process credit {credit} for link {Link}",
-            credit, link.Name);
-
-        var oldIsDrain = IsDrain;
-
-        this.credit = credit;
-        IsDrain = drain;
-
-        if (oldIsDrain && !IsDrain)
-        {
-            runDeliverMessages();
-        }
+        Log.CreditReceived(logger, credit, LinkName);
+        onCreditAvailable();
     }
 
     private ArraySegment<byte> GetNextTag()
@@ -126,65 +123,69 @@ public sealed class Consumer
         return new ArraySegment<byte>(BitConverter.GetBytes(Interlocked.Increment(ref deliveryTag)));
     }
 
-    public bool TryToDeliver(AmqpMessage message)
+    /// <summary>
+    /// Send a message that doesn't belong to the queue, the link holds it until it gets a credit
+    /// </summary>
+    public void SendResponse(AmqpMessage message)
     {
-        logger.LogTrace("trying to deliver message {MessageSeqNo} to {Link}",
-            message.GetSequenceNumber(), LinkName);
+        link.SendMessageNoWait(message, GetNextTag(), AmqpConstants.NullBinary);
+    }
 
-        if (credit <= 0)
+    /// <summary>
+    /// Lock and send the message
+    /// </summary>
+    public DeliveryResult TryToDeliver(AmqpMessage message)
+    {
+        // only one message at a time, otherwise more than one message can be sent for the last credit
+        lock (syncLock)
         {
-            logger.LogTrace("consumer {Link} is drain", LinkName);
+            if (!HasCredit)
+            {
+                return DeliveryResult.NoCredit;
+            }
 
-            return false;
+            var lockedMessage = messageQueue.TryLock(message, LinkName);
+            if (!lockedMessage.IsSuccess)
+            {
+                return DeliveryResult.MessageNotAvailable;
+            }
+
+            Send(lockedMessage.Value);
+            return DeliveryResult.Delivered;
         }
+    }
 
-        var clonedMessage = AddDeliveryTag(message);
-        if (!clonedMessage.IsSuccess) return false;
-
-        ReceivedMessages++;
+    private void Send(AmqpMessage message)
+    {
+        if (!message.TryGetLockToken(out var lockToken))
+        {
+            throw new InvalidOperationException($"The locked message {message.GetSequenceNumber()} doesn't have a lock token.");
+        }
 
         try
         {
-            link.SendMessageNoWait(clonedMessage.Value, clonedMessage.Value.DeliveryTag, new ArraySegment<byte>());
+            if (isReceiveAndDelete)
+            {
+                message.DeliveryTag = GetNextTag();
+                message.MessageAnnotations.Map.TryRemoveValue<object>(AmqpMessageConstants.LockedUntil, out _);
+                message.DeliveryAnnotations.Map.TryRemoveValue<object>(AmqpMessageConstants.LockToken, out _);
+            }
 
-            logger.LogTrace("delivered message {MessageSeqNo} to {Link} with DeliveryTag {DeliveryTag}, DeliveryCount {DeliveryCount}",
-                clonedMessage.Value.GetSequenceNumber(), LinkName, clonedMessage.Value.DeliveryTag, clonedMessage.Value.Header.DeliveryCount ?? 0);
+            link.SendMessageNoWait(message, message.DeliveryTag, AmqpConstants.NullBinary);
+            ReceivedMessages++;
+
+            if (isReceiveAndDelete)
+            {
+                messageQueue.TryRemove(lockToken, LinkName);
+            }
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "error in delivering message {MessageSeqNo} to {Link}",
                  message.GetSequenceNumber(), LinkName);
 
-            if (settleType == SettleMode.SettleOnDispose
-                && message.DeliveryTag.Array != null
-                && messageQueue.TryRemove(new Guid(message.DeliveryTag.Array), link.Name))
-            {
-                // reprocess message right away 
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private Result<AmqpMessage> AddDeliveryTag(AmqpMessage message)
-    {
-        if (settleType == SettleMode.SettleOnDispose)
-        {
-            var lockedMessage = messageQueue.TryLock(message, link.Name);
-            if (!lockedMessage.IsSuccess)
-            {
-                return Result.Fail();
-            }
-
-            return lockedMessage.Value;
-        }
-        else
-        {
-            var clonedMessage = message.Clone(true);
-            clonedMessage.DeliveryTag = GetNextTag();
-
-            return clonedMessage;
+            // it counts as a delivery, so a message that can't be sent ends up in the dead-letter queue
+            messageQueue.TryRelease(lockToken, LinkName);
         }
     }
 }

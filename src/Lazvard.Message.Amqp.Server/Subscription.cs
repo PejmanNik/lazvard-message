@@ -1,8 +1,4 @@
-﻿using Lazvard.Message.Amqp.Server.Helpers;
-using Microsoft.Azure.Amqp;
-using Microsoft.Extensions.Logging;
-
-namespace Lazvard.Message.Amqp.Server;
+﻿namespace Lazvard.Message.Amqp.Server;
 
 public sealed class Subscription : SubscriptionBase
 {
@@ -16,41 +12,44 @@ public sealed class Subscription : SubscriptionBase
     {
     }
 
-    private IEnumerable<Consumer> GetActiveConsumers()
+    // the clients are free to use the same name or identifier for more than one receiver
+    protected override string GetConsumerId(SendingAmqpLink link) => Guid.NewGuid().ToString();
+
+    /// <summary>
+    /// Find the consumer with the fewest messages in order to distribute messages among all consumers equally
+    /// </summary>
+    private Consumer? GetNextConsumer()
     {
-        // sorting based on received messages in order to distribute messages among all consumers equally
-        return consumers.Values
-            .Where(x => !x.IsDrain)
-            .OrderBy(x => x.ReceivedMessages);
-    }
-
-    protected override void ProcessIncomingMessage(AmqpMessage message, CancellationToken stopToken)
-    {
-        logger.LogTrace("process message {MessageSeqNo} in subscription {Subscription}",
-            message.GetTraceId(), config.FullName);
-
-        var delivered = false;
-
-        var activeConsumers = GetActiveConsumers();
-        foreach (var consumer in activeConsumers)
+        Consumer? next = null;
+        foreach (var consumer in Consumers)
         {
-            delivered = consumer.TryToDeliver(message);
-
-            logger.LogTrace("delivering message {MessageSeqNo} in subscription {Subscription} to consumer {Link} was {Status}",
-             message.GetTraceId(), config.FullName, "", delivered ? "Successful" : "Failed");
-
-            if (delivered)
-                break;
+            if (consumer.HasCredit && (next is null || consumer.ReceivedMessages < next.ReceivedMessages))
+            {
+                next = consumer;
+            }
         }
 
-        if (!delivered)
+        return next;
+    }
+
+    protected override bool CanProcessMessages() => GetNextConsumer() is not null;
+
+    protected override void ProcessIncomingMessage(AmqpMessage message)
+    {
+        var messageSeqNo = message.GetSequenceNumber();
+
+        while (GetNextConsumer() is { } consumer)
         {
-            // try again to send the message
-            if (!messageQueue.TryReEnqueue(message))
-            {
-                logger.LogError("can not re-enqueue message {MessageSeqNo} in subscription {Subscription}",
-                    message.GetTraceId(), config.FullName);
-            }
+            var result = consumer.TryToDeliver(message);
+            Log.MessageDelivered(logger, messageSeqNo, consumer.LinkName, result);
+
+            // the last credit can be used by another message, try the next consumer
+            if (result != DeliveryResult.NoCredit) return;
+        }
+
+        if (!messageQueue.TryReEnqueue(message))
+        {
+            Log.MessageNotAvailable(logger, messageSeqNo, name);
         }
     }
 }
