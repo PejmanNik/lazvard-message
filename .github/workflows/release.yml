@@ -63,6 +63,7 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     name: Nuget Push
+    environment: Production
     permissions:
       id-token: write
       contents: read
