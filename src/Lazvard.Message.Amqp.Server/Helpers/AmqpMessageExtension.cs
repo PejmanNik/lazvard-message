@@ -132,6 +132,30 @@ static class AmqpMessageExtension
         return cloned;
     }
 
+    /// <summary>
+    /// A batched message carries one encoded AMQP message in each of its data sections
+    /// </summary>
+    public static IReadOnlyList<AmqpMessage> Unbatch(this AmqpMessage message)
+    {
+        if (message.MessageFormat != AmqpConstants.AmqpBatchedMessageFormat)
+        {
+            return [message];
+        }
+
+        return message.DataBody
+            .Select(data => ToByteArray(data.Value))
+            .Select(bytes => AmqpMessage.CreateAmqpStreamMessage(
+                new BufferListStream([new ArraySegment<byte>(bytes)]), true))
+            .ToArray();
+    }
+
+    private static byte[] ToByteArray(object value) => value switch
+    {
+        ArraySegment<byte> segment => segment.ToArray(),
+        byte[] bytes => bytes.ToArray(),
+        _ => throw new ArgumentException($"unexpected data section type '{value?.GetType()}'")
+    };
+
     public static ArraySegment<byte> GetMergedPayload(this AmqpMessage message)
     {
         byte[] data = message.GetPayload().SelectMany(x => x).ToArray();

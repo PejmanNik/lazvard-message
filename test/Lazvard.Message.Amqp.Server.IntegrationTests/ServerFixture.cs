@@ -31,7 +31,14 @@ internal sealed class ServerFixture : IDisposable
                 {
                     new TopicSubscriptionConfig("Subscription1"),
                     new TopicSubscriptionConfig("Subscription2")
-                })
+                }),
+                .. IsolatedQueues.All.Select(x => new TopicConfig(x, new []
+                {
+                    new TopicSubscriptionConfig("")
+                    {
+                        MaxDeliveryCount = 2,
+                    }
+                }))
             ],
     };
 
@@ -55,6 +62,39 @@ internal sealed class ServerFixture : IDisposable
         source.Cancel();
         broker.Stop();
     }
+}
+
+/// <summary>
+/// Queues that are used by only one test, so the tests don't need to clean up the server state
+/// </summary>
+internal static class IsolatedQueues
+{
+    public const string Peek = nameof(Peek);
+    public const string PeekFrom = nameof(PeekFrom);
+    public const string Renew = nameof(Renew);
+    public const string Defer = nameof(Defer);
+    public const string PartialDefer = nameof(PartialDefer);
+    public const string DeadLetter = nameof(DeadLetter);
+    public const string DeadLetterPeek = nameof(DeadLetterPeek);
+    public const string DeadLetterReason = nameof(DeadLetterReason);
+    public const string DeadLetterDeferred = nameof(DeadLetterDeferred);
+    public const string MaxDelivery = nameof(MaxDelivery);
+    public const string ReplyTo = nameof(ReplyTo);
+    public const string Batch = nameof(Batch);
+    public const string MixedCase = nameof(MixedCase);
+    public const string Nested = "parent/child";
+    public const string Credit = nameof(Credit);
+    public const string ReceiveAndDelete = nameof(ReceiveAndDelete);
+    public const string SharedIdentifier = nameof(SharedIdentifier);
+    public const string ModifiedProperties = nameof(ModifiedProperties);
+    public const string TimeToLive = nameof(TimeToLive);
+
+    public static readonly string[] All =
+    [
+        Peek, PeekFrom, Renew, Defer, PartialDefer, DeadLetter, DeadLetterPeek, DeadLetterReason, DeadLetterDeferred,
+        MaxDelivery, ReplyTo, Batch, MixedCase, Nested, Credit, ReceiveAndDelete, SharedIdentifier,
+        ModifiedProperties, TimeToLive
+    ];
 }
 
 [CollectionDefinition(Collection)]

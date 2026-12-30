@@ -23,17 +23,27 @@ public class NodeFactory
         var deadletterMessageQueue = new MessageQueue(config, stopToken, null, loggerFactory);
         var deadletterQueue = new Subscription(deadletterConfig, deadletterMessageQueue, consumerFactory, loggerFactory, stopToken);
         yield return deadletterQueue;
+        yield return CreateManagementSubscription(deadletterConfig, deadletterMessageQueue, consumerFactory);
 
         var messageQueue = new MessageQueue(config, stopToken, deadletterMessageQueue, loggerFactory);
         var subscription = new Subscription(config, messageQueue, consumerFactory, loggerFactory, stopToken);
         yield return subscription;
 
-        var managementConfig = new TopicSubscriptionConfig($"{config.Name}/{SubscriptionConstants.Management}")
-            .SetTopicName(config.TopicName);
-        yield return new ManagementSubscription(
-            messageQueue,
+        yield return CreateManagementSubscription(config, messageQueue, consumerFactory);
+    }
+
+    private ManagementSubscription CreateManagementSubscription(
+        TopicSubscriptionConfig subjectConfig,
+        IMessageQueue subjectMessageQueue,
+        ConsumerFactory consumerFactory)
+    {
+        var managementConfig = new TopicSubscriptionConfig($"{subjectConfig.Name}/{SubscriptionConstants.Management}")
+            .SetTopicName(subjectConfig.TopicName);
+
+        return new ManagementSubscription(
+            subjectMessageQueue,
             managementConfig,
-            new MessageQueue(config, stopToken, null, loggerFactory),
+            new MessageQueue(managementConfig, stopToken, null, loggerFactory),
             consumerFactory,
             loggerFactory,
             stopToken);

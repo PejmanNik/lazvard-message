@@ -31,7 +31,7 @@ public partial class Broker
         this.brokerSettings = brokerSettings;
         this.amqpSettings = amqpSettings;
         this.nodes = nodes
-            .ToDictionary(x => x.Name, x => x);
+            .ToDictionary(x => x.Name, x => x, StringComparer.OrdinalIgnoreCase);
 
         containerId = $"AmqpBroker-P{Environment.ProcessId}";
         amqpSettings.RuntimeProvider = this;
