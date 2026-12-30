@@ -45,6 +45,11 @@ public partial class Broker
     public void Stop()
     {
         transportListener.Close();
+
+        foreach (var connection in connections.Values)
+        {
+            connection.SafeClose();
+        }
     }
 
     private void OnAcceptTransport(TransportListener listener, TransportAsyncCallbackArgs args)

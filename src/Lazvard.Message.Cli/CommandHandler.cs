@@ -1,5 +1,6 @@
 ﻿using Lazvard.Message.Amqp.Server;
 using Lazvard.Message.Amqp.Server.Helpers;
+using Microsoft.Azure.Amqp;
 using Microsoft.Extensions.Logging;
 using Spectre.Console;
 using System.CommandLine;
@@ -31,52 +32,71 @@ public static class CommandHandler
         rootCommand.Options.Add(silentOption);
         rootCommand.Options.Add(initConfigOption);
 
-        rootCommand.SetAction((parsed) => RunServer(new AMQPServerParameters(
+        rootCommand.SetAction((parsed, stopToken) => RunServer(new AMQPServerParameters(
                 parsed.GetValue(configOption),
                 parsed.GetValue(silentOption),
                 parsed.GetValue(initConfigOption)),
-            loggerFactory));
+            loggerFactory, stopToken));
 
         var parseResult = rootCommand.Parse(args);
         return parseResult.InvokeAsync();
     }
 
-    public static async Task RunServer(AMQPServerParameters parameters, ILoggerFactory loggerFactory)
+    public static async Task<int> RunServer(AMQPServerParameters parameters, ILoggerFactory loggerFactory, CancellationToken stopToken)
     {
         var (config, certificate) = await AMQPServerHandler.StartAsync(parameters);
 
-        Console.WriteLine($"Lajvard ServiceBus service is successfully listening at http://{config.IP}:{config.Port}");
+        var nodeFactory = new NodeFactory(loggerFactory, stopToken);
+        var server = new Server(nodeFactory, loggerFactory);
+        Broker broker;
+        try
+        {
+            broker = server.Start(config, certificate);
+        }
+        catch (Exception ex)
+        {
+            AnsiConsole.MarkupLine($"[red]Can't listen at {Markup.Escape($"{config.IP}:{config.Port}")}[/]");
+            AnsiConsole.MarkupLine($"[red]Error: {Markup.Escape(ex.Message)}[/]");
+            return 1;
+        }
+
+        Console.WriteLine($"Lajvard ServiceBus service is successfully listening at {(config.UseHttps ? "amqps" : "amqp")}://{config.IP}:{config.Port}");
         Console.WriteLine();
 
         var connectionStringPanel =
             new Panel(
-                $"ConnectionString: Endpoint=sb://{config.IP}{(!config.UseHttps ? $":{config.Port}" : string.Empty)}/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=1;UseDevelopmentEmulator=true;")
+                $"ConnectionString: {BuildConnectionString(config)}")
             {
                 Border = BoxBorder.Double, Padding = new Padding(1, 1, 1, 1)
             };
         AnsiConsole.Write(connectionStringPanel);
         AnsiConsole.WriteLine();
 
-        var source = new CancellationTokenSource();
-        var exitEvent = new AsyncManualResetEvent(false);
-        Console.CancelKeyPress += (sender, eventArgs) =>
+        if (config.UseHttps && config.Port != AmqpConstants.DefaultSecurePort)
         {
-            Console.WriteLine("Lajvard ServiceBus service is closing");
+            Console.WriteLine($"The Azure SDK ignores the port of a secure endpoint, set the CustomEndpointAddress client option to sb://{config.IP}:{config.Port}");
+            Console.WriteLine();
+        }
 
-            eventArgs.Cancel = true;
-            exitEvent.Set();
-        };
+        // it's canceled by Ctrl+C or a termination signal
+        var exitEvent = new AsyncManualResetEvent(false);
+        using var registration = stopToken.Register(exitEvent.Set);
+        await exitEvent.WaitAsync(CancellationToken.None);
 
-        var nodeFactory = new NodeFactory(loggerFactory, source.Token);
-        var server = new Server(nodeFactory, loggerFactory);
-        var broker = server.Start(config, certificate);
-
-        Console.WriteLine();
-
-        await exitEvent.WaitAsync(default);
-        source.Cancel();
+        Console.WriteLine("Lajvard ServiceBus service is closing");
         broker.Stop();
 
         Console.WriteLine("Lajvard ServiceBus service successfully closed");
+        return 0;
+    }
+
+    private static string BuildConnectionString(CliConfig config)
+    {
+        const string credential = "SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=1;";
+
+        // UseDevelopmentEmulator turns off TLS in the client
+        return config.UseHttps
+            ? $"Endpoint=sb://{config.IP}/;{credential}"
+            : $"Endpoint=sb://{config.IP}:{config.Port}/;{credential}UseDevelopmentEmulator=true;";
     }
 }

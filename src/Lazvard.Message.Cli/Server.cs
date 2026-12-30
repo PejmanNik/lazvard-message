@@ -3,6 +3,8 @@ using Microsoft.Azure.Amqp;
 using Microsoft.Azure.Amqp.Sasl;
 using Microsoft.Azure.Amqp.Transport;
 using Microsoft.Extensions.Logging;
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 
 namespace Lazvard.Message.Cli;
@@ -20,6 +22,8 @@ public sealed class Server
 
     public Broker Start(CliConfig config, X509Certificate2? certificate)
     {
+        ThrowIfPortIsInUse(config);
+
         var amqpSettings = new AmqpSettings();
         var version = new AmqpVersion(1, 0, 0);
         var saslProvider = new SaslTransportProvider();
@@ -54,5 +58,16 @@ public sealed class Server
         broker.Start();
 
         return broker;
+    }
+
+    /// <summary>
+    /// The AMQP listener enables the address reuse, so it can silently share the port with another process
+    /// </summary>
+    private static void ThrowIfPortIsInUse(CliConfig config)
+    {
+        var address = IPAddress.TryParse(config.IP, out var ip) ? ip : IPAddress.Any;
+
+        using var listener = new TcpListener(address, config.Port);
+        listener.Start();
     }
 }
