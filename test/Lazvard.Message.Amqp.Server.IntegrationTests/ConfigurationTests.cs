@@ -30,9 +30,13 @@ public sealed class ConfigurationTests : IDisposable
         Assert.Equal(expected.Port, result.Value.Port);
         Assert.Equal(expected.LogLevel, result.Value.LogLevel);
         Assert.Equal(expected.Topics.Select(x => x.Name), result.Value.Topics.Select(x => x.Name));
+        Assert.Equal(GetSettings(expected.Queues), GetSettings(result.Value.Queues));
         Assert.Equal(
-            expected.Topics.SelectMany(x => x.Subscriptions).Select(x => (x.FullName, x.MaxDeliveryCount, x.LockDuration.ToTimeSpan())),
-            result.Value.Topics.SelectMany(x => x.Subscriptions).Select(x => (x.FullName, x.MaxDeliveryCount, x.LockDuration.ToTimeSpan())));
+            GetSettings(expected.Topics.SelectMany(x => x.Subscriptions)),
+            GetSettings(result.Value.Topics.SelectMany(x => x.Subscriptions)));
+
+        static IEnumerable<(string, int, TimeSpan)> GetSettings(IEnumerable<MessageEntityConfig> entities) =>
+            entities.Select(x => (x.Name, x.MaxDeliveryCount, x.LockDuration.ToTimeSpan()));
     }
 
     [Fact]
@@ -46,7 +50,7 @@ public sealed class ConfigurationTests : IDisposable
         Assert.Equal(defaults.Port, result.Value.Port);
         Assert.Equal(defaults.MaxFrameSize, result.Value.MaxFrameSize);
         Assert.Equal("", result.Value.CertificatePath);
-        Assert.Equal(50, result.Value.Topics.Single().Subscriptions.Single().MaxDeliveryCount);
+        Assert.Equal(50, result.Value.Queues.Single().MaxDeliveryCount);
     }
 
     [Fact]
@@ -55,9 +59,9 @@ public sealed class ConfigurationTests : IDisposable
         var path = Path.Combine(folder, "config.toml");
         await Configuration.WriteAsync(new CliConfig
         {
+            Queues = [new QueueConfig("q") { RequiresSession = true }],
             Topics =
             [
-                new TopicConfig("q", [new TopicSubscriptionConfig("") { RequiresSession = true }]),
                 new TopicConfig("t", [new TopicSubscriptionConfig("a") { RequiresSession = true }, new TopicSubscriptionConfig("b")]),
             ],
         }, path);
@@ -66,8 +70,15 @@ public sealed class ConfigurationTests : IDisposable
 
         Assert.True(result.IsSuccess, result.Error);
         Assert.Equal(
-            [("q/", true), ("t/a", true), ("t/b", false)],
-            result.Value.Topics.SelectMany(x => x.Subscriptions).Select(x => (x.FullName, x.RequiresSession)).Order());
+            [("q", true), ("a", true), ("b", false)],
+            result.Value.Queues.Concat<MessageEntityConfig>(result.Value.Topics.Single().Subscriptions)
+                .Select(x => (x.Name, x.RequiresSession)));
+    }
+
+    [Fact]
+    public void TopicConfig_SubscriptionWithoutName_Fails()
+    {
+        Assert.Throws<ArgumentException>(() => new TopicConfig("t", [new TopicSubscriptionConfig("")]));
     }
 
     [Theory]

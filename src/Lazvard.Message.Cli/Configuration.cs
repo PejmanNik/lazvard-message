@@ -110,66 +110,51 @@ public sealed class Configuration
             [nameof(BrokerConfig.Topics)] = topics,
         };
 
+        queues.AddRange(config.Queues.Select(x => BuildEntity(x, "Queue name")));
+
         foreach (var topic in config.Topics)
         {
-
-            var isQueue = topic.Subscriptions.Count() == 1 && string.IsNullOrEmpty(topic.Subscriptions.First().Name);
-
-            if (isQueue)
+            var subscriptionsArray = new TomlArray
             {
-                var queue = BuildSubscription(topic.Subscriptions.First());
-                queue[nameof(TopicConfig.Name)] = new TomlString
+                IsTableArray = true,
+            };
+            subscriptionsArray.AddRange(topic.Subscriptions.Select(x => BuildEntity(x, "Subscription name")));
+
+            topics.Add(new TomlTable
+            {
+                [nameof(TopicConfig.Name)] = new TomlString
                 {
                     Value = topic.Name,
-                    Comment = "Queue name",
-                };
-
-                queues.Add(queue);
-            }
-            else
-            {
-                var subscriptionsArray = new TomlArray
-                {
-                    IsTableArray = true,
-                };
-                subscriptionsArray.AddRange(topic.Subscriptions.Select(BuildSubscription));
-
-                topics.Add(new TomlTable
-                {
-                    [nameof(TopicConfig.Name)] = new TomlString
-                    {
-                        Value = topic.Name,
-                        Comment = "Topic name",
-                    },
-                    [nameof(TopicConfig.Subscriptions)] = subscriptionsArray,
-                });
-            }
-        };
+                    Comment = "Topic name",
+                },
+                [nameof(TopicConfig.Subscriptions)] = subscriptionsArray,
+            });
+        }
 
         toml.WriteTo(writer);
         await writer.FlushAsync();
     }
 
-    private static TomlTable BuildSubscription(TopicSubscriptionConfig config)
+    private static TomlTable BuildEntity(MessageEntityConfig config, string nameComment)
     {
         return new TomlTable
         {
-            [nameof(TopicSubscriptionConfig.Name)] = new TomlString
+            [nameof(MessageEntityConfig.Name)] = new TomlString
             {
                 Value = config.Name,
-                Comment = "Subscription name"
+                Comment = nameComment
             },
-            [nameof(TopicSubscriptionConfig.MaxDeliveryCount)] = new TomlInteger
+            [nameof(MessageEntityConfig.MaxDeliveryCount)] = new TomlInteger
             {
                 Value = config.MaxDeliveryCount,
                 Comment = "Number of maximum deliveries. The default value is 50 times"
             },
-            [nameof(TopicSubscriptionConfig.LockDuration)] = new TomlString
+            [nameof(MessageEntityConfig.LockDuration)] = new TomlString
             {
                 Value = config.LockDuration.ToString(),
                 Comment = "ISO 8601 lock duration for the subscription. The default value is 1 minute"
             },
-            [nameof(TopicSubscriptionConfig.RequiresSession)] = new TomlBoolean
+            [nameof(MessageEntityConfig.RequiresSession)] = new TomlBoolean
             {
                 Value = config.RequiresSession,
                 Comment = "Only accept the messages with a session id, and deliver them to the session receivers. The default value is false"
@@ -181,6 +166,7 @@ public sealed class Configuration
     {
        return new CliConfig
         {
+            Queues = [new QueueConfig("queue-1")],
             Topics =
             [
                 new TopicConfig("topic-1", new[]
@@ -191,10 +177,6 @@ public sealed class Configuration
                 {
                     new TopicSubscriptionConfig("topic-2-subscription-a"),
                     new TopicSubscriptionConfig("topic-2-subscription-b")
-                }),
-                new TopicConfig("queue-1", new[]
-                {
-                    new TopicSubscriptionConfig("")
                 }),
             ],
         };
@@ -256,7 +238,7 @@ public sealed class Configuration
         var topics = ReadTables(config, nameof(BrokerConfig.Topics))
             .Select(ReadTopic);
         var queues = ReadTables(config, ConfigurationSections.Queues)
-            .Select(x => new TopicConfig(ReadName(x, "queue"), [ReadSubscription(x, string.Empty)]));
+            .Select(x => ReadEntity(x, new QueueConfig(ReadName(x, "queue"))));
 
         var result = new CliConfig
         {
@@ -270,10 +252,11 @@ public sealed class Configuration
             // 512 is the minimum that is allowed by AMQP
             MaxFrameSize = (uint)ReadInteger(amqp, nameof(BrokerConfig.MaxFrameSize), defaults.MaxFrameSize, 512, uint.MaxValue),
             MaxMessageSize = (uint)ReadInteger(amqp, nameof(BrokerConfig.MaxMessageSize), defaults.MaxMessageSize, 1, uint.MaxValue),
-            Topics = topics.Concat(queues).ToArray(),
+            Queues = queues.ToArray(),
+            Topics = topics.ToArray(),
         };
 
-        ThrowIfDuplicated(result.Topics.Select(x => x.Name), "queue or topic");
+        ThrowIfDuplicated(result.Topics.Select(x => x.Name).Concat(result.Queues.Select(x => x.Name)), "queue or topic");
 
         return result;
     }
@@ -282,7 +265,7 @@ public sealed class Configuration
     {
         var name = ReadName(topic, "topic");
         var subscriptions = ReadTables(topic, nameof(TopicConfig.Subscriptions))
-            .Select(x => ReadSubscription(x, ReadName(x, "subscription")))
+            .Select(x => ReadEntity(x, new TopicSubscriptionConfig(ReadName(x, "subscription"))))
             .ToArray();
 
         ThrowIfDuplicated(subscriptions.Select(x => x.Name), $"subscription of '{name}'");
@@ -290,22 +273,20 @@ public sealed class Configuration
         return new TopicConfig(name, subscriptions);
     }
 
-    private static TopicSubscriptionConfig ReadSubscription(TomlNode node, string name)
+    /// <param name="config">It has the default values of the settings that are missing</param>
+    private static T ReadEntity<T>(TomlNode node, T config) where T : MessageEntityConfig
     {
-        var defaults = new TopicSubscriptionConfig(name);
-
-        var lockDurationText = ReadString(node, nameof(TopicSubscriptionConfig.LockDuration), defaults.LockDuration.ToString());
+        var lockDurationText = ReadString(node, nameof(MessageEntityConfig.LockDuration), config.LockDuration.ToString());
         if (!Duration.TryParse(lockDurationText, out var lockDuration) || lockDuration.ToTimeSpan() <= TimeSpan.Zero)
         {
-            throw new FormatException($"'{lockDurationText}' is not a valid {nameof(TopicSubscriptionConfig.LockDuration)}, it should be a positive ISO 8601 duration like PT1M");
+            throw new FormatException($"'{lockDurationText}' is not a valid {nameof(MessageEntityConfig.LockDuration)}, it should be a positive ISO 8601 duration like PT1M");
         }
 
-        return new TopicSubscriptionConfig(name)
-        {
-            LockDuration = lockDuration,
-            MaxDeliveryCount = (int)ReadInteger(node, nameof(TopicSubscriptionConfig.MaxDeliveryCount), defaults.MaxDeliveryCount, 1, int.MaxValue),
-            RequiresSession = ReadBoolean(node, nameof(TopicSubscriptionConfig.RequiresSession), defaults.RequiresSession),
-        };
+        config.LockDuration = lockDuration;
+        config.MaxDeliveryCount = (int)ReadInteger(node, nameof(MessageEntityConfig.MaxDeliveryCount), config.MaxDeliveryCount, 1, int.MaxValue);
+        config.RequiresSession = ReadBoolean(node, nameof(MessageEntityConfig.RequiresSession), config.RequiresSession);
+
+        return config;
     }
 
     private static IEnumerable<TomlNode> ReadTables(TomlNode node, string key)

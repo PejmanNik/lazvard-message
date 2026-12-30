@@ -1,24 +1,21 @@
-﻿using Lazvard.Message.Amqp.Server.Constants;
+using Lazvard.Message.Amqp.Server.Constants;
 
 namespace Lazvard.Message.Amqp.Server;
 
+/// <summary>
+/// Sends the messages that are received from a link to a queue or a topic
+/// </summary>
 public sealed class Publisher
 {
     private readonly ReceivingAmqpLink link;
-    private readonly SubscriptionHandler subscriptionHandler;
+    private readonly IMessageTarget target;
     private readonly ILogger logger;
-    private readonly ISubscription? managementSubscription;
-    private readonly bool isManagement;
 
-    public Publisher(ReceivingAmqpLink link, SubscriptionHandler subscriptionHandler, ILoggerFactory loggerFactory)
+    public Publisher(ReceivingAmqpLink link, IMessageTarget target, ILoggerFactory loggerFactory)
     {
         this.link = link;
-        this.subscriptionHandler = subscriptionHandler;
+        this.target = target;
         logger = loggerFactory.CreateLogger<Publisher>();
-
-        var address = (link.Settings.Target as Target)?.Address;
-        isManagement = address is not null && AddressParser.Parse(address).IsManagement;
-        managementSubscription = isManagement ? subscriptionHandler.GetSubscription(address!) : null;
 
         this.link.RegisterMessageListener(OnMessage);
     }
@@ -27,14 +24,12 @@ public sealed class Publisher
     {
         try
         {
-            if (isManagement)
-            {
-                ProcessManagementRequest(message);
-            }
-            else
-            {
-                ProcessMessage(message);
-            }
+            ProcessMessage(message);
+        }
+        catch (AmqpException ex)
+        {
+            logger.LogWarning("the message received from link '{Link}' is rejected: {Reason}", link.Name, ex.Message);
+            link.RejectMessage(message, ex);
         }
         catch (Exception ex)
         {
@@ -43,46 +38,21 @@ public sealed class Publisher
         }
     }
 
-    private void ProcessManagementRequest(AmqpMessage message)
-    {
-        var replyTo = message.Properties?.ReplyTo;
-        if (managementSubscription is null || replyTo is null || !managementSubscription.HasAddress(replyTo))
-        {
-            link.RejectMessage(message, new AmqpException(AmqpErrorCode.NotAllowed,
-                $"Can't find the reply link with address '{replyTo}'"));
-
-            return;
-        }
-
-        managementSubscription.Write(message);
-        link.AcceptMessage(message, true);
-    }
-
     private void ProcessMessage(AmqpMessage message)
     {
-        if (subscriptionHandler.MessageSubscriptions.Length == 0)
-        {
-            logger.LogWarning("There is no subscriber in the topic '{Link}'", link.Name);
-            link.RejectMessage(message, new AmqpException(AmqpErrorCode.NotAllowed,
-                   $"There is no subscriber in the topic to process this message"));
-
-            return;
-        }
-
         AmqpMessage[] messages = message.MessageFormat == AmqpConstants.AmqpBatchedMessageFormat
             ? message.Unbatch()
             : [message];
 
-        if (subscriptionHandler.IsSessionQueue && messages.Any(x => x.Properties?.GroupId is null))
+        // reject the whole batch before sending any of its messages
+        if (target.RequiresSession && messages.Any(x => x.Properties?.GroupId is null))
         {
-            link.RejectMessage(message, new AmqpException(AmqpErrorCode.NotAllowed, SessionConstants.SessionIdRequiredError));
-
-            return;
+            throw new AmqpException(AmqpErrorCode.NotAllowed, SessionConstants.SessionIdRequiredError);
         }
 
         foreach (var item in messages)
         {
-            subscriptionHandler.Write(item);
+            target.Enqueue(item);
         }
 
         link.AcceptMessage(message, true);

@@ -1,4 +1,5 @@
-﻿using Lazvard.Message.Amqp.Server.Constants;
+using Lazvard.Message.Amqp.Server.Constants;
+using Lazvard.Message.Amqp.Server.Management;
 
 namespace Lazvard.Message.Amqp.Server;
 
@@ -7,6 +8,7 @@ public class NodeFactory
     private readonly ILoggerFactory loggerFactory;
     private readonly CancellationToken stopToken;
     private readonly TimeProvider timeProvider;
+    private readonly ConsumerFactory consumerFactory;
 
     /// <param name="timeProvider">The source of the current time and the timers, the default is the system clock</param>
     public NodeFactory(ILoggerFactory loggerFactory, CancellationToken stopToken, TimeProvider? timeProvider = null)
@@ -14,80 +16,58 @@ public class NodeFactory
         this.loggerFactory = loggerFactory;
         this.stopToken = stopToken;
         this.timeProvider = timeProvider ?? TimeProvider.System;
+        consumerFactory = new ConsumerFactory(loggerFactory);
     }
 
-    protected virtual IEnumerable<ISubscription> CreateSubscriptions(TopicSubscriptionConfig config)
+    public virtual IEnumerable<INode> Create(BrokerConfig config)
     {
-        var consumerFactory = new ConsumerFactory(loggerFactory);
+        return config.Queues.Select(CreateQueueNode)
+            .Concat(config.Topics.Select(CreateTopicNode))
+            .Append(new CbsNode(loggerFactory));
+    }
 
+    private INode CreateQueueNode(QueueConfig config)
+    {
+        return new QueueNode(config.Name, CreateEntity(config.Name, config, isTarget: true), loggerFactory);
+    }
+
+    private INode CreateTopicNode(TopicConfig config)
+    {
+        var subscriptions = config.Subscriptions
+            .Select(x => KeyValuePair.Create(x.Name, CreateEntity($"{config.Name}/{x.Name}", x, isTarget: false)))
+            .ToArray();
+
+        var topic = new Topic(
+            config.Name, subscriptions.Select(x => x.Value.Queue).ToArray(), loggerFactory, timeProvider, stopToken);
+        var management = new ManagementEndpoint(config.Name, null, topic, loggerFactory);
+
+        return new TopicNode(config.Name, topic, management, subscriptions, loggerFactory);
+    }
+
+    /// <param name="isTarget">The clients can send messages to it, they can't send to a subscription</param>
+    private MessageEntity CreateEntity(string name, MessageEntityConfig config, bool isTarget)
+    {
+        var deadletterName = $"{name}/{SubscriptionConstants.DeadletterQueue}";
         // the dead-letter queue doesn't support sessions
-        var deadletterConfig = new TopicSubscriptionConfig($"{config.Name}/{SubscriptionConstants.DeadletterQueue}")
+        var deadletterConfig = new QueueConfig(deadletterName)
         {
             LockDuration = config.LockDuration,
             MaxDeliveryCount = config.MaxDeliveryCount,
             TimeToLive = config.TimeToLive,
-        }.SetTopicName(config.TopicName);
-        var deadletterMessageQueue = new MessageQueue(deadletterConfig, stopToken, null, loggerFactory, timeProvider);
-        var deadletterQueue = new Subscription(deadletterConfig, deadletterMessageQueue, consumerFactory, loggerFactory, stopToken);
-        yield return deadletterQueue;
-        yield return CreateManagementSubscription(deadletterConfig, deadletterMessageQueue, consumerFactory);
+        };
+        var deadletter = CreateEntity(deadletterName, deadletterConfig, null, isTarget: false);
 
-        var messageQueue = new MessageQueue(config, stopToken, deadletterMessageQueue, loggerFactory, timeProvider);
-        yield return config.RequiresSession
-            ? new SessionSubscription(config, messageQueue, consumerFactory, loggerFactory)
-            : new Subscription(config, messageQueue, consumerFactory, loggerFactory, stopToken);
-
-        yield return CreateManagementSubscription(config, messageQueue, consumerFactory);
+        return CreateEntity(name, config, deadletter, isTarget);
     }
 
-    private ManagementSubscription CreateManagementSubscription(
-        TopicSubscriptionConfig subjectConfig,
-        IMessageQueue subjectMessageQueue,
-        ConsumerFactory consumerFactory)
+    private MessageEntity CreateEntity(string name, MessageEntityConfig config, MessageEntity? deadletter, bool isTarget)
     {
-        var managementConfig = new TopicSubscriptionConfig($"{subjectConfig.Name}/{SubscriptionConstants.Management}")
-            .SetTopicName(subjectConfig.TopicName);
+        var queue = new MessageQueue(name, config, stopToken, deadletter?.Queue, loggerFactory, timeProvider);
+        ISubscription subscription = config.RequiresSession
+            ? new SessionSubscription(name, queue, consumerFactory, loggerFactory)
+            : new Subscription(name, queue, consumerFactory, loggerFactory, stopToken);
+        var management = new ManagementEndpoint(name, queue, isTarget ? queue : null, loggerFactory);
 
-        return new ManagementSubscription(
-            subjectMessageQueue,
-            managementConfig,
-            new MessageQueue(managementConfig, stopToken, null, loggerFactory, timeProvider),
-            consumerFactory,
-            loggerFactory,
-            stopToken);
-    }
-
-    protected virtual INode CreateNode(TopicConfig config)
-    {
-        var subscriptions = config.Subscriptions.SelectMany(CreateSubscriptions).ToList();
-        MessageQueue? topicQueue = null;
-
-        if (IsTopic(config))
-        {
-            // the clients schedule the messages of a topic in the topic itself, so it needs its own queue and management
-            var topicConfig = new TopicSubscriptionConfig("").SetTopicName(config.Name);
-            topicQueue = CreateTopicQueue(topicConfig, SubscriptionHandler.GetMessageSubscriptions(subscriptions));
-            subscriptions.Add(CreateManagementSubscription(topicConfig, topicQueue, new ConsumerFactory(loggerFactory)));
-        }
-
-        var subscriptionHandler = new SubscriptionHandler(subscriptions, loggerFactory, topicQueue);
-
-        return new TopicNode(config, subscriptionHandler, loggerFactory);
-    }
-
-    // a queue has only one subscription without a name, and a topic without any subscription rejects the messages
-    private static bool IsTopic(TopicConfig config) =>
-        config.Subscriptions.Any() && config.Subscriptions.All(x => x.Name != "");
-
-    private MessageQueue CreateTopicQueue(TopicSubscriptionConfig topicConfig, ISubscription[] messageSubscriptions) =>
-        new(topicConfig, stopToken, null, loggerFactory, timeProvider, message =>
-        {
-            foreach (var subscription in messageSubscriptions) subscription.Write(message);
-        });
-
-    public virtual IEnumerable<INode> Create(BrokerConfig config)
-    {
-        return config.Topics.Select(CreateNode)
-            .Append(new CbsNode(loggerFactory));
+        return new MessageEntity(queue, subscription, management, deadletter);
     }
 }

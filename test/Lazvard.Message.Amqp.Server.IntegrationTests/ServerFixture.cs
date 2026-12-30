@@ -20,12 +20,19 @@ internal sealed class ServerFixture : IDisposable
     {
         Port = port,
         MaxMessageSize = 64 * 1024 * 1024,
+        Queues =
+            [
+                new QueueConfig("Queue1"),
+                .. SessionQueues.All.Select(x => new QueueConfig(x)
+                {
+                    RequiresSession = true,
+                    MaxDeliveryCount = 2,
+                    LockDuration = Duration.FromSeconds(x == SessionQueues.Expiration ? 1u : 60u),
+                }),
+                .. IsolatedQueues.All.Select(x => new QueueConfig(x) { MaxDeliveryCount = 2 })
+            ],
         Topics =
             [
-                new TopicConfig("Queue1", new []
-                {
-                    new TopicSubscriptionConfig("")
-                }),
                 new TopicConfig("Topic1", new []
                 {
                     new TopicSubscriptionConfig("Subscription1")
@@ -49,23 +56,7 @@ internal sealed class ServerFixture : IDisposable
                 {
                     new TopicSubscriptionConfig("Subscription1"),
                     new TopicSubscriptionConfig("Subscription2")
-                }),
-                .. SessionQueues.All.Select(x => new TopicConfig(x, new []
-                {
-                    new TopicSubscriptionConfig("")
-                    {
-                        RequiresSession = true,
-                        MaxDeliveryCount = 2,
-                        LockDuration = Duration.FromSeconds(x == SessionQueues.Expiration ? 1u : 60u),
-                    }
-                })),
-                .. IsolatedQueues.All.Select(x => new TopicConfig(x, new []
-                {
-                    new TopicSubscriptionConfig("")
-                    {
-                        MaxDeliveryCount = 2,
-                    }
-                }))
+                })
             ],
     };
 
@@ -126,13 +117,14 @@ internal static class IsolatedQueues
     public const string ScheduleSend = nameof(ScheduleSend);
     public const string ScheduleCancel = nameof(ScheduleCancel);
     public const string SchedulePast = nameof(SchedulePast);
+    public const string ScheduleParallel = nameof(ScheduleParallel);
 
     public static readonly string[] All =
     [
         Peek, PeekFrom, Renew, Defer, PartialDefer, DeadLetter, DeadLetterPeek, DeadLetterReason, DeadLetterDeferred,
         MaxDelivery, ReplyTo, Batch, MixedCase, Nested, Credit, ReceiveAndDelete, SharedIdentifier,
         ModifiedProperties, TimeToLive, Prefetch, LargeBody, Protocol,
-        Schedule, ScheduleSend, ScheduleCancel, SchedulePast
+        Schedule, ScheduleSend, ScheduleCancel, SchedulePast, ScheduleParallel
     ];
 }
 

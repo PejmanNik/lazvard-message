@@ -13,11 +13,13 @@ public class ScheduledMessageTests
     private static readonly TimeSpan shortTime = TimeSpan.FromMilliseconds(200);
     private readonly ServiceBusClient client;
     private readonly FakeTimeProvider time;
+    private readonly int port;
 
     public ScheduledMessageTests(ManualTimeFixture fixture)
     {
         client = fixture.Client;
         time = fixture.Time;
+        port = fixture.Port;
     }
 
     private static void AssertReceivedOnTime(ServiceBusReceivedMessage? message, string body, DateTimeOffset dueTime)
@@ -166,5 +168,60 @@ public class ScheduledMessageTests
 
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => sender.ScheduleMessageAsync(new ServiceBusMessage("invalid"), time.GetUtcNow() + delay));
+    }
+
+    [Fact]
+    public async Task ScheduleMessage_InParallel_KeepsEachMessageAndItsResponse()
+    {
+        const int count = 300;
+        await using var sender = client.CreateSender(IsolatedQueues.ScheduleParallel);
+        await using var receiver = client.CreateReceiver(IsolatedQueues.ScheduleParallel);
+        var dueTime = time.GetUtcNow() + delay;
+
+        // the binary values can point to the received buffer, which the library reuses for the next requests
+        static byte[] CreateData(int id) => Enumerable.Repeat((byte)id, 500).ToArray();
+
+        var sequenceNumbers = await Task.WhenAll(Enumerable.Range(0, count).Select(async id =>
+        {
+            var message = new ServiceBusMessage(CreateData(id)) { MessageId = id.ToString() };
+            message.ApplicationProperties["data"] = CreateData(id);
+            var sequenceNumber = await sender.ScheduleMessageAsync(message, dueTime);
+            await receiver.PeekMessagesAsync(5, 0);
+
+            return sequenceNumber;
+        }));
+
+        for (var id = 0; id < count; id++)
+        {
+            var message = await receiver.PeekMessageAsync(sequenceNumbers[id]);
+
+            Assert.Equal(sequenceNumbers[id], message.SequenceNumber);
+            Assert.Equal(id.ToString(), message.MessageId);
+            Assert.Equal(CreateData(id), message.Body.ToArray());
+            Assert.Equal(CreateData(id), message.ApplicationProperties["data"]);
+        }
+    }
+
+    [Theory]
+    [InlineData("EmptyTopic", "There is no subscriber")]
+    [InlineData("EmptyTopic/Subscriptions/unknown", "Can not find the subscription")]
+    public async Task ScheduleMessage_NobodyCanReceive_Fails(string address, string error)
+    {
+        // the client retries some of the errors
+        await using var noRetryClient = new ServiceBusClient(ClientFixture.GetConnectionString(port),
+            new ServiceBusClientOptions { RetryOptions = new ServiceBusRetryOptions { MaxRetries = 0 } });
+        await using var sender = noRetryClient.CreateSender(address);
+
+        var exception = await Assert.ThrowsAnyAsync<Exception>(
+            () => sender.ScheduleMessageAsync(new ServiceBusMessage("invalid"), time.GetUtcNow() + delay));
+        Assert.Contains(error, exception.ToString());
+    }
+
+    [Fact]
+    public async Task PeekMessage_Topic_IsNotAllowed()
+    {
+        await using var receiver = client.CreateReceiver(topic);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => receiver.PeekMessageAsync());
     }
 }

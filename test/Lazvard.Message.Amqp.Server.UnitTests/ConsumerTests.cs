@@ -12,7 +12,7 @@ public class ConsumerTests
 
     private static async Task<(MessageQueue, AmqpMessage)> CreateQueueAsync()
     {
-        var queue = new MessageQueue(new TopicSubscriptionConfig("sub"), CancellationToken.None, null, NullLoggerFactory.Instance);
+        var queue = new MessageQueue("sub", new QueueConfig("sub"), CancellationToken.None, null, NullLoggerFactory.Instance);
         queue.Enqueue(AmqpMessage.Create(new AmqpValue { Value = "body" }));
 
         return (queue, await queue.DequeueAsync());

@@ -17,13 +17,16 @@ public class ScheduledMessageTests
     private DateTime UtcNow => timeProvider.GetUtcNow().UtcDateTime;
 
     private MessageQueue CreateQueue(
-        IMessageQueue? deadletterQueue = null, bool requiresSession = false, Action<AmqpMessage>? forwardTo = null) => new(
-        new TopicSubscriptionConfig("sub") { TimeToLive = Duration.FromHours(1), RequiresSession = requiresSession },
+        IMessageQueue? deadletterQueue = null, bool requiresSession = false) => new(
+        "sub",
+        new QueueConfig("sub") { TimeToLive = Duration.FromHours(1), RequiresSession = requiresSession },
         stopSource.Token,
         deadletterQueue,
         NullLoggerFactory.Instance,
-        timeProvider,
-        forwardTo);
+        timeProvider);
+
+    private Topic CreateTopic(params IMessageTarget[] subscriptions) =>
+        new("topic", subscriptions, NullLoggerFactory.Instance, timeProvider, stopSource.Token);
 
     private AmqpMessage CreateMessage(string id, TimeSpan? delay = null, string? sessionId = null)
     {
@@ -155,38 +158,53 @@ public class ScheduledMessageTests
     }
 
     [Fact]
-    public void ForwardTo_ReceivesTheMessagesWhenTheyAreDue()
+    public void Topic_SubscriptionsReceiveTheMessagesWhenTheyAreDue()
     {
-        using var target = CreateQueue();
-        using var queue = CreateQueue(forwardTo: x => target.Enqueue(x));
+        using var first = CreateQueue();
+        using var second = CreateQueue();
+        using var topic = CreateTopic(first, second);
         var message = CreateMessage("a", delay);
         message.Header.Ttl = 1000;
-        queue.Enqueue(message);
-        queue.Enqueue(CreateMessage("b"));
-        Assert.Equal(["b"], GetIds(target.Peek(10, null)));
-        Assert.Equal(["a"], GetIds(queue.Peek(10, null)));
+        Assert.Equal(1, topic.Enqueue(message));
+        Assert.Equal(2, topic.Enqueue(CreateMessage("b")));
+        Assert.Equal(["b"], GetIds(first.Peek(10, null)));
 
         timeProvider.Advance(delay);
-        Assert.Empty(queue.Peek(10, null));
-        var forwarded = target.Peek(10, null)[1];
-        Assert.Equal(AmqpMessageConstants.ActiveState, GetState(forwarded));
-        Assert.Equal(UtcNow.AddSeconds(1), forwarded.Properties.AbsoluteExpiryTime);
+        foreach (var subscription in new[] { first, second })
+        {
+            Assert.Equal(["b", "a"], GetIds(subscription.Peek(10, null)));
+            var forwarded = subscription.Peek(10, null)[1];
+            Assert.Equal(AmqpMessageConstants.ActiveState, GetState(forwarded));
+            Assert.Equal(UtcNow.AddSeconds(1), forwarded.Properties.AbsoluteExpiryTime);
+        }
     }
 
     [Fact]
-    public void ForwardTo_Fails_TheOtherMessagesAreStillForwarded()
+    public void Topic_CancelScheduled_RemovesAllOrNone()
     {
-        var forwarded = new List<AmqpMessage>();
-        using var queue = CreateQueue(forwardTo: x =>
-        {
-            if (x.Properties.MessageId.ToString() == "a") throw new InvalidOperationException();
-            forwarded.Add(x);
-        });
-        queue.Enqueue(CreateMessage("a", delay));
-        queue.Enqueue(CreateMessage("b", delay));
+        using var subscription = CreateQueue();
+        using var topic = CreateTopic(subscription);
+        var first = topic.Enqueue(CreateMessage("a", delay));
+        topic.Enqueue(CreateMessage("b", delay));
+
+        Assert.False(topic.TryCancelScheduled([first, 100]));
+        Assert.True(topic.TryCancelScheduled([first]));
 
         timeProvider.Advance(delay);
-        Assert.Equal(["b"], GetIds(forwarded));
+        Assert.Equal(["b"], GetIds(subscription.Peek(10, null)));
+    }
+
+    [Fact]
+    public void Topic_EnqueueFails_TheOtherMessagesAreStillSent()
+    {
+        // it doesn't have a dead-letter queue, so it can't accept a message without a session
+        using var subscription = CreateQueue(requiresSession: true);
+        using var topic = CreateTopic(subscription);
+        topic.Enqueue(CreateMessage("a", delay));
+        topic.Enqueue(CreateMessage("b", delay, "session"));
+
+        timeProvider.Advance(delay);
+        Assert.Equal(["b"], GetIds(subscription.Peek(10, null)));
     }
 
     [Fact]

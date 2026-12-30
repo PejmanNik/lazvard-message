@@ -11,7 +11,8 @@ public class AllocationTests
     private const string link = "link";
 
     private readonly MessageQueue queue = new(
-        new TopicSubscriptionConfig("sub") { MaxDeliveryCount = int.MaxValue },
+        "sub",
+        new QueueConfig("sub") { MaxDeliveryCount = int.MaxValue },
         CancellationToken.None,
         null,
         NullLoggerFactory.Instance);

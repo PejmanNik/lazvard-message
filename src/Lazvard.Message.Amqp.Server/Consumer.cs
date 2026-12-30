@@ -50,17 +50,14 @@ public sealed class Consumer
         this.messageQueue = messageQueue;
         this.onCreditAvailable = onCreditAvailable;
         // the messages of a session don't have their own lock, they are locked as long as the session is
-        var requiresSession = messageQueue is ISessionMessageQueue { RequiresSession: true };
+        var requiresSession = messageQueue.RequiresSession;
         lockLostError = requiresSession
             ? ManagementConstants.Errors.SessionLockLostError
             : ManagementConstants.Errors.MessageLockLostError;
-        lockHolder = requiresSession ? GetSessionHolderName(link.Name) : link.Name;
+        lockHolder = requiresSession ? link.GetSessionHolderName(link.Name) : link.Name;
         this.link.RegisterCreditListener(OnCredit);
         this.link.RegisterDispositionListener(OnDisposition);
     }
-
-    /// <inheritdoc cref="LinkExtension.GetSessionHolderName"/>
-    public string GetSessionHolderName(string linkName) => link.GetSessionHolderName(linkName);
 
     private void OnDisposition(Delivery delivery)
     {
@@ -134,14 +131,6 @@ public sealed class Consumer
     private ArraySegment<byte> GetNextTag()
     {
         return new ArraySegment<byte>(BitConverter.GetBytes(Interlocked.Increment(ref deliveryTag)));
-    }
-
-    /// <summary>
-    /// Send a message that doesn't belong to the queue, the link holds it until it gets a credit
-    /// </summary>
-    public void SendResponse(AmqpMessage message)
-    {
-        link.SendMessageNoWait(message, GetNextTag(), AmqpConstants.NullBinary);
     }
 
     /// <summary>

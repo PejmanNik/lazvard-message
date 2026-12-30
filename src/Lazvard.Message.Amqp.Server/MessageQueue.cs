@@ -4,19 +4,8 @@ using System.Diagnostics.CodeAnalysis;
 
 namespace Lazvard.Message.Amqp.Server;
 
-public interface IMessageQueue
+public interface IMessageQueue : IMessageTarget
 {
-    /// <summary>
-    /// Add the message to the queue, it's not available before its scheduled enqueue time
-    /// </summary>
-    /// <returns>The sequence number, a scheduled message gets a new one when it becomes available</returns>
-    long Enqueue(AmqpMessage message);
-
-    /// <summary>
-    /// Remove all of the scheduled messages, or none of them if any of them is not scheduled anymore
-    /// </summary>
-    bool TryCancelScheduled(ReadOnlySpan<long> sequenceNumbers);
-
     /// <summary>
     /// Wait for the available message with the lowest sequence number
     /// </summary>
@@ -75,7 +64,7 @@ public interface IMessageQueue
 public sealed partial class MessageQueue : ISessionMessageQueue, IDisposable
 {
     // guards the messages and their state, the only other locks that can be acquired while holding it
-    // are lockedItems' one and the ones of the dead-letter queue and the queues that forwardTo writes to
+    // are lockedItems' one and the ones of the dead-letter queue
     private readonly Lock syncLock = new();
     private readonly Dictionary<long, BrokerMessage> items = [];
     // all of the messages in the order of the sequence number
@@ -89,7 +78,7 @@ public sealed partial class MessageQueue : ISessionMessageQueue, IDisposable
     private readonly TimeProvider timeProvider;
     private readonly ILogger<MessageQueue> logger;
     private readonly IMessageQueue? deadletterQueue;
-    private readonly Action<AmqpMessage>? forwardTo;
+    private readonly MessageScheduler<BrokerMessage> scheduler;
     private readonly string name;
     private readonly int maxDeliveryCount;
     private readonly TimeSpan lockDuration;
@@ -97,34 +86,27 @@ public sealed partial class MessageQueue : ISessionMessageQueue, IDisposable
     private long sequenceNo = 0;
 
     /// <param name="timeProvider">The source of the current time and the timers, the default is the system clock</param>
-    /// <param name="forwardTo">
-    /// Receives the messages when they are due, instead of making them available in this queue
-    /// </param>
     public MessageQueue(
-        TopicSubscriptionConfig topicSubscriptionConfig,
+        string name,
+        MessageEntityConfig config,
         CancellationToken stopToken,
         IMessageQueue? deadletterQueue,
         ILoggerFactory loggerFactory,
-        TimeProvider? timeProvider = null,
-        Action<AmqpMessage>? forwardTo = null)
+        TimeProvider? timeProvider = null)
     {
-        name = topicSubscriptionConfig.FullName;
-        maxDeliveryCount = topicSubscriptionConfig.MaxDeliveryCount;
-        lockDuration = topicSubscriptionConfig.LockDuration.ToTimeSpan();
-        timeToLive = topicSubscriptionConfig.TimeToLive.ToTimeSpan();
+        this.name = name;
+        maxDeliveryCount = config.MaxDeliveryCount;
+        lockDuration = config.LockDuration.ToTimeSpan();
+        timeToLive = config.TimeToLive.ToTimeSpan();
         logger = loggerFactory.CreateLogger<MessageQueue>();
         this.timeProvider = timeProvider ?? TimeProvider.System;
         lockedItems = new ExpirationList(OnLockExpiration, this.timeProvider, stopToken);
         this.deadletterQueue = deadletterQueue;
-        this.forwardTo = forwardTo;
-        this.stopToken = stopToken;
-        scheduleTimer = this.timeProvider.CreateTimer(
-            _ => OnScheduleTimer(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-        stopToken.Register(scheduleTimer.Dispose);
-        RequiresSession = topicSubscriptionConfig.RequiresSession;
+        scheduler = new(name, syncLock, EnqueueScheduled, this.timeProvider, logger, stopToken);
+        RequiresSession = config.RequiresSession;
     }
 
-    private DateTime UtcNow => timeProvider.GetUtcNow().UtcDateTime;
+    private DateTime UtcNow => timeProvider.GetUtcDateTime();
 
     private void OnLockExpiration(BrokerMessage message)
     {
@@ -152,12 +134,6 @@ public sealed partial class MessageQueue : ISessionMessageQueue, IDisposable
 
     private long EnqueueNow(AmqpMessage message)
     {
-        if (forwardTo is not null)
-        {
-            forwardTo(message);
-            lock (syncLock) return ++sequenceNo;
-        }
-
         var now = UtcNow;
         var storedMessage = CreateStoredMessage(message, now, AmqpMessageConstants.ActiveState);
 
@@ -181,9 +157,38 @@ public sealed partial class MessageQueue : ISessionMessageQueue, IDisposable
 
             var item = AddMessage(storedMessage);
             MakeAvailable(item);
+            Log.MessageWritten(logger, item.SequenceNumber, name);
 
             return item.SequenceNumber;
         }
+    }
+
+    /// <summary>
+    /// Keep the message until it's due. It can be peeked or canceled, but it doesn't belong to its session yet
+    /// </summary>
+    private long Schedule(AmqpMessage message, DateTime dueTime)
+    {
+        var storedMessage = CreateStoredMessage(message, UtcNow, AmqpMessageConstants.ScheduledState);
+
+        lock (syncLock)
+        {
+            var item = AddMessage(storedMessage, isScheduled: true);
+            scheduler.Add(item.SequenceNumber, dueTime, item);
+
+            return item.SequenceNumber;
+        }
+    }
+
+    private long EnqueueScheduled(BrokerMessage item)
+    {
+        RemoveItem(item);
+        // it's like a message that is sent just now, so it gets a new sequence number
+        return EnqueueNow(item.Message);
+    }
+
+    public bool TryCancelScheduled(ReadOnlySpan<long> sequenceNumbers)
+    {
+        lock (syncLock) return scheduler.TryCancel(sequenceNumbers, RemoveItem);
     }
 
     private static AmqpMessage CreateStoredMessage(AmqpMessage message, DateTime enqueuedTime, object state)
@@ -573,7 +578,7 @@ public sealed partial class MessageQueue : ISessionMessageQueue, IDisposable
 
     public void Dispose()
     {
-        scheduleTimer.Dispose();
+        scheduler.Dispose();
         semaphore.Dispose();
     }
 }
