@@ -134,12 +134,16 @@ public class ScheduledMessageTests
         // it stays in the topic until it's due
         Assert.Null(await receiver1.PeekMessageAsync());
 
+        // the order of the delivery is not guaranteed when both of them are available
         time.Advance(delay);
-        time.Advance(tick);
-
         foreach (var receiver in new[] { receiver1, receiver2 })
         {
             AssertReceivedOnTime(await receiver.ReceiveMessageAsync(waitTime), "scheduled", dueTime);
+        }
+
+        time.Advance(tick);
+        foreach (var receiver in new[] { receiver1, receiver2 })
+        {
             AssertReceivedOnTime(await receiver.ReceiveMessageAsync(waitTime), "sent", dueTime + tick);
             Assert.Null(await receiver.ReceiveMessageAsync(shortTime));
         }
