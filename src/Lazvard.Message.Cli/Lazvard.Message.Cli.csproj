@@ -42,6 +42,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Lazvard.Message.Amqp.Server.IntegrationTests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Lazvard.Message.Amqp.Server\Lazvard.Message.Amqp.Server.csproj" />
   </ItemGroup>
 

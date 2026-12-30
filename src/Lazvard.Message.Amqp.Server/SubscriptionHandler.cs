@@ -22,14 +22,18 @@ public class SubscriptionHandler
                 .Select(s => KeyValuePair.Create(s.Name.ToLowerInvariant(), s))
         );
 
+        MessageSubscriptions = this.subscriptions.Values
+            .Where(x => !x.Name.EndsWith(SubscriptionConstants.Management))
+            .Where(x => !x.Name.EndsWith(SubscriptionConstants.DeadletterQueue))
+            .ToArray();
+
         logger = loggerFactory.CreateLogger<SubscriptionHandler>();
     }
 
-    public IEnumerable<ISubscription> GetMessageSubscription() =>
-        subscriptions
-        .Where(x => !x.Value.Name.EndsWith(SubscriptionConstants.Management))
-        .Where(x => !x.Value.Name.EndsWith(SubscriptionConstants.DeadletterQueue))
-        .Select(x => x.Value);
+    /// <summary>
+    /// The subscriptions that receive the published messages
+    /// </summary>
+    public ISubscription[] MessageSubscriptions { get; }
 
     public ISubscription? GetSubscription(Address address) =>
         subscriptions.GetValueOrDefault(AddressParser.Parse(address).Subscription.ToLowerInvariant());

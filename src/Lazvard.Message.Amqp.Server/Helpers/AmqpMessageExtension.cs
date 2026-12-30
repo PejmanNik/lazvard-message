@@ -3,182 +3,241 @@ using Microsoft.Azure.Amqp;
 using Microsoft.Azure.Amqp.Encoding;
 using Microsoft.Azure.Amqp.Framing;
 using System.Diagnostics.CodeAnalysis;
-using System.Reflection;
+using System.Runtime.CompilerServices;
 
 namespace Lazvard.Message.Amqp.Server.Helpers;
 
+/// <summary>
+/// The sections of a stored message are shared with its copies, and a copy can be encoded at any time after
+/// it is created. So a stored section should never be modified, it should be replaced with a modified copy.
+/// </summary>
 static class AmqpMessageExtension
 {
+    private static readonly BufferListStream emptyStream = new([]);
+    private static readonly Type streamMessageType = AmqpMessage.CreateReceivedMessage().GetType();
+
+    // Microsoft.Azure.Amqp v2 can't create a message with modified sections, or read the encoded body
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "set_Header")]
+    private static extern void SetHeader(AmqpMessage message, Header? value);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "set_DeliveryAnnotations")]
+    private static extern void SetDeliveryAnnotations(AmqpMessage message, DeliveryAnnotations? value);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "set_Properties")]
+    private static extern void SetProperties(AmqpMessage message, Properties? value);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "set_Footer")]
+    private static extern void SetFooter(AmqpMessage message, Footer? value);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "GetBodySectionStream")]
+    private static extern Stream? GetBodySectionStream(AmqpMessage message);
+
     public static long GetSequenceNumber(this AmqpMessage message)
     {
-        message.MessageAnnotations.Map.TryGetValue(
-            AmqpMessageConstants.SequenceNumber,
-            out object val);
-
-        return (long?)val ?? 0;
+        return message.MessageAnnotations.Map.TryGetValue(AmqpMessageConstants.SequenceNumber, out object value)
+            && value is long sequenceNumber ? sequenceNumber : 0;
     }
 
-    public static string GetTraceId(this AmqpMessage message)
+    /// <summary>
+    /// Create an independent message with its own header, properties, message annotations and body.
+    /// The other sections are shared with the source, and the body can only be read from a readable copy
+    /// </summary>
+    public static AmqpMessage CreateStoredMessage(this AmqpMessage message)
     {
-        return $"{GetSequenceNumber(message)}-{message.GetHashCode()}";
+        var body = EncodeBody(message);
+
+        // the library decodes the whole message to encode it again, unless the body is in a separate stream
+        var stored = AmqpMessage.CreateAmqpStreamMessage(emptyStream,
+            new BufferListStream(body.Length == 0 ? [] : [new ArraySegment<byte>(body)]), false);
+
+        var annotations = new MessageAnnotations();
+        CopyTo(message.MessageAnnotations?.Map, annotations.Map);
+
+        SetHeader(stored, Copy(message.Header));
+        SetDeliveryAnnotations(stored, message.DeliveryAnnotations);
+        stored.MessageAnnotations = annotations;
+        SetProperties(stored, Copy(message.Properties));
+        stored.ApplicationProperties = message.ApplicationProperties;
+        SetFooter(stored, message.Footer);
+
+        return stored;
     }
 
-    private static Lazy<FieldInfo> GetPayloadInitializedField(AmqpMessage message) => new(() => message
-        .GetType()
-        .GetField("payloadInitialized", BindingFlags.Instance | BindingFlags.NonPublic)
-        ?? throw new ArgumentException("can't find payloadInitialized"));
-
-    private static Lazy<Dictionary<string, PropertyInfo>> GetProperties(AmqpMessage message) => new(() => message
-        .GetType()
-        .GetProperties(BindingFlags.Instance | BindingFlags.Public)
-        .ToDictionary(x => x.Name));
-
-    public static AmqpMessage IncreaseDeliveryCount(this AmqpMessage message)
+    /// <summary>
+    /// Copy the encoded body, as the received buffers are bigger than the message and they go back to the pool
+    /// </summary>
+    private static byte[] EncodeBody(AmqpMessage message)
     {
-        message.Header.DeliveryCount = (message.Header.DeliveryCount ?? 0) + 1;
-        return message;
-    }
+        // only the stream messages give access to the encoded body
+        if (message.GetType() != streamMessageType) message = message.Clone();
 
-    public static AmqpMessage Clone(this AmqpMessage message, bool deepClone = false)
-    {
-        // Microsoft.Azure.Amqp v2 don't have a suitable clone method
-        AmqpMessage cloned = message.Clone();
-        GetPayloadInitializedField(cloned).Value.SetValue(cloned, false);
-        Dictionary<string, PropertyInfo> properties = GetProperties(cloned).Value;
-
-        if (!deepClone)
+        // the encoded body of the library has only the last section
+        if (message.DataBody is ICollection<Data> { Count: > 1 } data)
         {
-            cloned.MessageAnnotations = message.MessageAnnotations;
-            cloned.ApplicationProperties = message.ApplicationProperties;
-
-            properties[nameof(AmqpMessage.Header)].SetValue(cloned, message.Header);
-            properties[nameof(AmqpMessage.DeliveryAnnotations)].SetValue(cloned, message.DeliveryAnnotations);
-            properties[nameof(AmqpMessage.Properties)].SetValue(cloned, message.Properties);
-            properties[nameof(AmqpMessage.Footer)].SetValue(cloned, message.Footer);
-        }
-        else
-        {
-            if (message.Header != null)
-            {
-                properties[nameof(AmqpMessage.Header)].SetValue(cloned, new Header());
-                cloned.Header.Durable = message.Header.Durable;
-                cloned.Header.Priority = message.Header.Priority;
-                cloned.Header.Ttl = message.Header.Ttl;
-                cloned.Header.FirstAcquirer = message.Header.FirstAcquirer;
-                cloned.Header.DeliveryCount = message.Header.DeliveryCount;
-            }
-            else
-            {
-                properties[nameof(AmqpMessage.Header)].SetValue(cloned, new Header());
-            }
-
-            if (message.DeliveryAnnotations != null)
-            {
-                properties[nameof(AmqpMessage.DeliveryAnnotations)].SetValue(cloned, new DeliveryAnnotations());
-                cloned.DeliveryAnnotations.Map.Merge(message.DeliveryAnnotations.Map);
-            }
-            else
-            {
-                properties[nameof(AmqpMessage.DeliveryAnnotations)].SetValue(cloned, new DeliveryAnnotations());
-            }
-
-            if (message.MessageAnnotations != null)
-            {
-                properties[nameof(AmqpMessage.MessageAnnotations)].SetValue(cloned, new MessageAnnotations());
-                cloned.MessageAnnotations.Map.Merge(message.MessageAnnotations.Map);
-            }
-            else
-            {
-                properties[nameof(AmqpMessage.MessageAnnotations)].SetValue(cloned, new MessageAnnotations());
-            }
-
-            if (message.ApplicationProperties != null)
-            {
-                properties[nameof(AmqpMessage.ApplicationProperties)].SetValue(cloned, new ApplicationProperties());
-                cloned.ApplicationProperties.Map.Merge(message.ApplicationProperties.Map);
-            }
-
-            if (message.Properties != null)
-            {
-                properties[nameof(AmqpMessage.Properties)].SetValue(cloned, new Properties());
-
-                cloned.Properties.MessageId = message.Properties.MessageId;
-                cloned.Properties.UserId = message.Properties.UserId;
-                cloned.Properties.To = message.Properties.To;
-                cloned.Properties.Subject = message.Properties.Subject;
-                cloned.Properties.ReplyTo = message.Properties.ReplyTo;
-                cloned.Properties.CorrelationId = message.Properties.CorrelationId;
-                cloned.Properties.ContentType = message.Properties.ContentType;
-                cloned.Properties.ContentEncoding = message.Properties.ContentEncoding;
-                cloned.Properties.AbsoluteExpiryTime = message.Properties.AbsoluteExpiryTime;
-                cloned.Properties.CreationTime = message.Properties.CreationTime;
-                cloned.Properties.GroupId = message.Properties.GroupId;
-                cloned.Properties.GroupSequence = message.Properties.GroupSequence;
-                cloned.Properties.ReplyToGroupId = message.Properties.ReplyToGroupId;
-            }
-            else
-            {
-                properties[nameof(AmqpMessage.Properties)].SetValue(cloned, new Properties());
-            }
-
-            if (message.Footer != null)
-            {
-                properties[nameof(AmqpMessage.Footer)].SetValue(cloned, new Footer());
-                cloned.Footer.Map.Merge(message.Footer.Map);
-            }
+            return data.SelectMany(x => AmqpMessage.Create(x).GetMergedPayload()).ToArray();
         }
 
+        if (message.SequenceBody is ICollection<AmqpSequence> { Count: > 1 } sequences)
+        {
+            return sequences.SelectMany(x => AmqpMessage.Create([x]).GetMergedPayload()).ToArray();
+        }
 
-        return cloned;
+        using var bodyStream = GetBodySectionStream(message);
+        var body = bodyStream is null ? [] : new byte[bodyStream.Length];
+        bodyStream?.ReadExactly(body);
+
+        return body;
     }
 
-    public static void SetApplicationProperties(this AmqpMessage message, IEnumerable<KeyValuePair<string, object>>? properties)
+    /// <summary>
+    /// Create a copy of a stored message that can be sent, it shares everything with the stored message.
+    /// It's not possible to read the body of the copy
+    /// </summary>
+    public static AmqpMessage CreateCopy(this AmqpMessage stored)
     {
-        foreach (var property in properties ?? [])
+        var copy = AmqpMessage.CreateAmqpStreamMessage(emptyStream, GetBodySectionStream(stored), false);
+        return ShareSections(stored, copy, stored.DeliveryAnnotations, stored.MessageAnnotations);
+    }
+
+    /// <summary>
+    /// Create a copy of a stored message to read its body
+    /// </summary>
+    public static AmqpMessage CreateReadableCopy(this AmqpMessage stored)
+    {
+        var copy = AmqpMessage.CreateAmqpStreamMessage((BufferListStream)GetBodySectionStream(stored)!, false);
+        return ShareSections(stored, copy, stored.DeliveryAnnotations, stored.MessageAnnotations);
+    }
+
+    /// <inheritdoc cref="CreateCopy(AmqpMessage)"/>
+    public static AmqpMessage CreateLockedCopy(this AmqpMessage stored, Guid lockToken, DateTime lockedUntil)
+    {
+        var deliveryAnnotations = new DeliveryAnnotations();
+        CopyTo(stored.DeliveryAnnotations?.Map, deliveryAnnotations.Map);
+        deliveryAnnotations.Map[AmqpMessageConstants.LockToken] = lockToken;
+
+        var messageAnnotations = new MessageAnnotations();
+        CopyTo(stored.MessageAnnotations.Map, messageAnnotations.Map);
+        messageAnnotations.Map[AmqpMessageConstants.LockedUntil] = lockedUntil;
+
+        var copy = AmqpMessage.CreateAmqpStreamMessage(emptyStream, GetBodySectionStream(stored), false);
+        copy.DeliveryTag = new ArraySegment<byte>(lockToken.ToByteArray());
+
+        return ShareSections(stored, copy, deliveryAnnotations, messageAnnotations);
+    }
+
+    private static AmqpMessage ShareSections(
+        AmqpMessage stored, AmqpMessage copy, DeliveryAnnotations? deliveryAnnotations, MessageAnnotations messageAnnotations)
+    {
+        SetHeader(copy, stored.Header);
+        SetDeliveryAnnotations(copy, deliveryAnnotations);
+        copy.MessageAnnotations = messageAnnotations;
+        SetProperties(copy, stored.Properties);
+        copy.ApplicationProperties = stored.ApplicationProperties;
+        SetFooter(copy, stored.Footer);
+
+        return copy;
+    }
+
+    private static Header Copy(Header? header) => new()
+    {
+        Durable = header?.Durable,
+        Priority = header?.Priority,
+        Ttl = header?.Ttl,
+        FirstAcquirer = header?.FirstAcquirer,
+        DeliveryCount = header?.DeliveryCount,
+    };
+
+    private static Properties Copy(Properties? properties) => new()
+    {
+        MessageId = properties?.MessageId,
+        UserId = properties?.UserId ?? default,
+        To = properties?.To,
+        Subject = properties?.Subject,
+        ReplyTo = properties?.ReplyTo,
+        CorrelationId = properties?.CorrelationId,
+        ContentType = properties?.ContentType ?? default,
+        ContentEncoding = properties?.ContentEncoding ?? default,
+        AbsoluteExpiryTime = properties?.AbsoluteExpiryTime,
+        CreationTime = properties?.CreationTime,
+        GroupId = properties?.GroupId,
+        GroupSequence = properties?.GroupSequence,
+        ReplyToGroupId = properties?.ReplyToGroupId,
+    };
+
+    private static void CopyTo(AmqpMap? source, AmqpMap target)
+    {
+        if (source is null) return;
+
+        foreach (var item in source)
         {
-            // it's null for a received message without any application properties
-            message.ApplicationProperties ??= new ApplicationProperties();
-            message.ApplicationProperties.Map[property.Key] = property.Value;
+            target[item.Key] = item.Value;
         }
     }
 
-    public static IEnumerable<KeyValuePair<string, object>> ToProperties(this AmqpMap? map)
+    public static void IncreaseDeliveryCount(this AmqpMessage stored)
     {
-        // AmqpMap doesn't implement the generic IEnumerable
-        foreach (var item in map ?? [])
+        var header = Copy(stored.Header);
+        header.DeliveryCount = (header.DeliveryCount ?? 0) + 1;
+        SetHeader(stored, header);
+    }
+
+    public static void SetMessageState(this AmqpMessage stored, object state)
+    {
+        var annotations = new MessageAnnotations();
+        CopyTo(stored.MessageAnnotations.Map, annotations.Map);
+        annotations.Map[AmqpMessageConstants.MessageState] = state;
+        stored.MessageAnnotations = annotations;
+    }
+
+    public static void SetApplicationProperties(this AmqpMessage stored, AmqpMap? properties)
+    {
+        if (properties is null || properties.Count == 0) return;
+
+        var applicationProperties = new ApplicationProperties();
+        CopyTo(stored.ApplicationProperties?.Map, applicationProperties.Map);
+        foreach (var item in properties)
         {
-            yield return new(item.Key.ToString() ?? "", item.Value);
+            // the keys can be symbol, but only string is valid for the application properties
+            applicationProperties.Map[item.Key.Key as string ?? item.Key.ToString()] = item.Value;
         }
+
+        stored.ApplicationProperties = applicationProperties;
     }
 
     /// <summary>
     /// A batched message carries one encoded AMQP message in each of its data sections
     /// </summary>
-    public static IReadOnlyList<AmqpMessage> Unbatch(this AmqpMessage message)
+    public static AmqpMessage[] Unbatch(this AmqpMessage message)
     {
-        if (message.MessageFormat != AmqpConstants.AmqpBatchedMessageFormat)
-        {
-            return [message];
-        }
-
         return message.DataBody
-            .Select(data => ToByteArray(data.Value))
-            .Select(bytes => AmqpMessage.CreateAmqpStreamMessage(
-                new BufferListStream([new ArraySegment<byte>(bytes)]), true))
+            .Select(data => AmqpMessage.CreateAmqpStreamMessage(
+                new BufferListStream([ToSegment(data.Value)]), false))
             .ToArray();
     }
 
-    private static byte[] ToByteArray(object value) => value switch
+    private static ArraySegment<byte> ToSegment(object value) => value switch
     {
-        ArraySegment<byte> segment => segment.ToArray(),
-        byte[] bytes => bytes.ToArray(),
+        ArraySegment<byte> segment => segment,
+        byte[] bytes => new ArraySegment<byte>(bytes),
         _ => throw new ArgumentException($"unexpected data section type '{value?.GetType()}'")
     };
 
     public static ArraySegment<byte> GetMergedPayload(this AmqpMessage message)
     {
-        byte[] data = message.GetPayload().SelectMany(x => x).ToArray();
-        return new ArraySegment<byte>(data);
+        var segments = message.GetPayload();
+
+        var length = 0;
+        foreach (var segment in segments) length += segment.Count;
+
+        var payload = new byte[length];
+        var offset = 0;
+        foreach (var segment in segments)
+        {
+            segment.AsSpan().CopyTo(payload.AsSpan(offset));
+            offset += segment.Count;
+        }
+
+        return new ArraySegment<byte>(payload);
     }
 
     public static Result<T> ReadAsMap<T>(this AmqpMessage message, MapKey key)

@@ -36,6 +36,13 @@ The new Azure SDK supports HTTP transport for local emulators, so HTTPS is no lo
 
 With `UseHttps`, remove `UseDevelopmentEmulator=true` from the connection string, as it turns off TLS in the client. The Azure SDK ignores the port of a secure endpoint, so if you don't use the default port (5671), set the `CustomEndpointAddress` client option too.
 
+The log level is `Information` by default. To log every message, for example to debug a problem, set it in the configuration file and restart Lazvard:
+
+```toml
+[Server]
+LogLevel = "Trace" # Trace, Debug, Information, Warning, Error, Critical or None
+```
+
 It's important to note that Lazvard is stateless, meaning that once you close it, all messages and information will be lost.
 
 

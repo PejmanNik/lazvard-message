@@ -1,4 +1,6 @@
-﻿namespace Lazvard.Message.Amqp.Server.Constants;
+﻿using Microsoft.Azure.Amqp.Encoding;
+
+namespace Lazvard.Message.Amqp.Server.Constants;
 
 internal static class DeadLetterProperties
 {
@@ -6,9 +8,14 @@ internal static class DeadLetterProperties
     public const string ErrorDescription = "DeadLetterErrorDescription";
     public const string MaxDeliveryCountExceeded = "MaxDeliveryCountExceeded";
 
-    public static IEnumerable<KeyValuePair<string, object>> Create(string? reason, string? description)
+    /// <summary>
+    /// Add the reason and the description to the properties, a new map is created only when it is required
+    /// </summary>
+    public static AmqpMap? AddTo(AmqpMap? properties, string? reason, string? description)
     {
-        if (reason is not null) yield return new(Reason, reason);
-        if (description is not null) yield return new(ErrorDescription, description);
+        if (reason is not null) (properties ??= [])[new MapKey(Reason)] = reason;
+        if (description is not null) (properties ??= [])[new MapKey(ErrorDescription)] = description;
+
+        return properties;
     }
 }

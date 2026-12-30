@@ -1,11 +1,12 @@
 ﻿using Lazvard.Message.Amqp.Server.Constants;
 using Lazvard.Message.Amqp.Server.Helpers;
 using Microsoft.Azure.Amqp;
+using Microsoft.Azure.Amqp.Encoding;
+using Microsoft.Azure.Amqp.Framing;
 using Microsoft.Extensions.Logging;
+using System.Diagnostics.CodeAnalysis;
 
 namespace Lazvard.Message.Amqp.Server;
-
-using MessageProperties = IEnumerable<KeyValuePair<string, object>>;
 
 public interface IMessageQueue
 {
@@ -26,7 +27,7 @@ public interface IMessageQueue
     /// <summary>
     /// Renew all of the locks, or none of them if any of them is lost
     /// </summary>
-    Result<DateTime> TryRenewLocks(IReadOnlyCollection<Guid> lockTokens, string linkName);
+    Result<DateTime> TryRenewLocks(ReadOnlySpan<Guid> lockTokens, string linkName);
 
     bool IsLocked(Guid lockToken, string linkName);
 
@@ -34,14 +35,14 @@ public interface IMessageQueue
     /// Release the lock and make the message available again,
     /// or dead-letter it when it has reached the maximum delivery count
     /// </summary>
-    bool TryRelease(Guid lockToken, string linkName, MessageProperties? propertiesToModify = null);
+    bool TryRelease(Guid lockToken, string linkName, AmqpMap? propertiesToModify = null);
 
-    bool TryDefer(Guid lockToken, string linkName, MessageProperties? propertiesToModify = null);
+    bool TryDefer(Guid lockToken, string linkName, AmqpMap? propertiesToModify = null);
 
     /// <summary>
     /// Release the lock and move the message to the dead-letter queue
     /// </summary>
-    bool TryDeadletter(Guid lockToken, string linkName, MessageProperties? propertiesToModify = null);
+    bool TryDeadletter(Guid lockToken, string linkName, AmqpMap? propertiesToModify = null);
 
     bool TryRemove(AmqpMessage message);
 
@@ -53,12 +54,12 @@ public interface IMessageQueue
     /// <summary>
     /// Lock all of the deferred messages, or none of them if any of them is not available
     /// </summary>
-    Result<IReadOnlyList<AmqpMessage>> TryLockDeferred(IReadOnlyCollection<long> sequenceNumbers, string linkName);
+    Result<IReadOnlyList<AmqpMessage>> TryLockDeferred(ReadOnlySpan<long> sequenceNumbers, string linkName);
 
     /// <summary>
     /// Remove all of the deferred messages, or none of them if any of them is not available
     /// </summary>
-    Result<IReadOnlyList<AmqpMessage>> TryRemoveDeferred(IReadOnlyCollection<long> sequenceNumbers);
+    Result<IReadOnlyList<AmqpMessage>> TryRemoveDeferred(ReadOnlySpan<long> sequenceNumbers);
 
     /// <param name="fromSequenceNumber">The first sequence number to return, inclusive</param>
     IReadOnlyList<AmqpMessage> Peek(int maxMessages, long? fromSequenceNumber);
@@ -66,22 +67,32 @@ public interface IMessageQueue
 
 public sealed class MessageQueue : IMessageQueue, IDisposable
 {
-    // guards the messages and their content, the only other lock that can be
-    // acquired while holding it is the dead-letter queue's one
+    // guards the messages and their state, the only other locks that can be
+    // acquired while holding it are the dead-letter queue's and lockedItems' ones
     private readonly object syncLock = new();
-    private readonly SortedDictionary<long, BrokerMessage> items = [];
-    private readonly SortedSet<long> availableItems = [];
+    private readonly Dictionary<long, BrokerMessage> items = [];
+    // all of the messages in the order of the sequence number
+    private BrokerMessage? firstItem;
+    private BrokerMessage? lastItem;
+    // can have stale entries for the messages that are not available anymore, they are ignored when they are dequeued
+    private readonly PriorityQueue<BrokerMessage, long> availableItems = new();
     // has at least one count for each available item
     private readonly SemaphoreSlim semaphore = new(0);
     private readonly ExpirationList lockedItems;
     private readonly ILogger<MessageQueue> logger;
-    private readonly TopicSubscriptionConfig config;
     private readonly IMessageQueue? deadletterQueue;
+    private readonly string name;
+    private readonly int maxDeliveryCount;
+    private readonly TimeSpan lockDuration;
+    private readonly TimeSpan timeToLive;
     private long sequenceNo = 0;
 
     public MessageQueue(TopicSubscriptionConfig topicSubscriptionConfig, CancellationToken stopToken, IMessageQueue? deadletterQueue, ILoggerFactory loggerFactory)
     {
-        config = topicSubscriptionConfig;
+        name = topicSubscriptionConfig.FullName;
+        maxDeliveryCount = topicSubscriptionConfig.MaxDeliveryCount;
+        lockDuration = topicSubscriptionConfig.LockDuration.ToTimeSpan();
+        timeToLive = topicSubscriptionConfig.TimeToLive.ToTimeSpan();
         logger = loggerFactory.CreateLogger<MessageQueue>();
         lockedItems = new ExpirationList(OnLockExpiration, stopToken);
         this.deadletterQueue = deadletterQueue;
@@ -91,83 +102,112 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
     {
         try
         {
-            logger.LogTrace("message {MessageSeqNo} in subscription {Subscription} with lock {LockId} expired and requeued",
-                message.TraceId, config.FullName, message.LockToken);
-
             lock (syncLock)
             {
+                Log.LockExpired(logger, message.SequenceNumber, name, message.LockToken);
                 ReleaseMessage(message);
             }
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "can not release the expired message {MessageSeqNo} in subscription {Subscription}",
-                message.TraceId, config.FullName);
+                message.SequenceNumber, name);
         }
     }
 
     public long Enqueue(AmqpMessage message)
     {
-        var clonedMessage = message.Clone(true);
+        var storedMessage = message.CreateStoredMessage();
         var now = DateTime.UtcNow;
-        var timeToLive = GetTimeToLive(clonedMessage);
+        var messageTimeToLive = GetTimeToLive(storedMessage.Header);
 
-        clonedMessage.MessageAnnotations.Map[AmqpMessageConstants.EnqueuedTime] = now;
-        clonedMessage.MessageAnnotations.Map[AmqpMessageConstants.MessageState] = (int)MessageState.Active;
+        var annotations = storedMessage.MessageAnnotations.Map;
+        annotations[AmqpMessageConstants.EnqueuedTime] = now;
+        annotations[AmqpMessageConstants.MessageState] = AmqpMessageConstants.ActiveState;
 
-        clonedMessage.Header.DeliveryCount ??= 0;
-        clonedMessage.Properties.MessageId ??= Guid.NewGuid();
-        clonedMessage.Properties.CreationTime = now;
-        clonedMessage.Properties.AbsoluteExpiryTime = timeToLive < DateTime.MaxValue - now
-            ? now + timeToLive
+        var header = storedMessage.Header;
+        header.DeliveryCount ??= 0;
+        // it's in milliseconds and can't hold more than 49 days, clients use the expiry time in that case
+        header.Ttl = (uint)Math.Min(messageTimeToLive.TotalMilliseconds, uint.MaxValue);
+
+        var properties = storedMessage.Properties;
+        properties.MessageId ??= Guid.NewGuid();
+        properties.CreationTime = now;
+        properties.AbsoluteExpiryTime = messageTimeToLive < DateTime.MaxValue - now
+            ? now + messageTimeToLive
             : DateTime.MaxValue;
-        // the header is in milliseconds and can't hold more than 49 days, clients use the expiry time in that case
-        clonedMessage.Header.Ttl = (uint)Math.Min(timeToLive.TotalMilliseconds, uint.MaxValue);
 
         lock (syncLock)
         {
             var messageSeqNo = ++sequenceNo;
-            clonedMessage.MessageAnnotations.Map[AmqpMessageConstants.SequenceNumber] = messageSeqNo;
-            clonedMessage.MessageAnnotations.Map[AmqpMessageConstants.EnqueueSequenceNumber] = messageSeqNo;
+            object boxedSeqNo = messageSeqNo;
+            annotations[AmqpMessageConstants.SequenceNumber] = boxedSeqNo;
+            annotations[AmqpMessageConstants.EnqueueSequenceNumber] = boxedSeqNo;
 
-            items.Add(messageSeqNo, new BrokerMessage(clonedMessage));
-            MakeAvailable(messageSeqNo);
+            var item = new BrokerMessage(storedMessage, messageSeqNo);
+            AddItem(item);
+            MakeAvailable(item);
 
             return messageSeqNo;
         }
     }
 
-    private TimeSpan GetTimeToLive(AmqpMessage message)
+    private TimeSpan GetTimeToLive(Header header)
     {
-        var timeToLive = config.TimeToLive.ToTimeSpan();
+        return header.Ttl is { } messageTtl && messageTtl < timeToLive.TotalMilliseconds
+            ? TimeSpan.FromMilliseconds(messageTtl)
+            : timeToLive;
+    }
 
-        if (message.Header.Ttl is { } messageTtl && messageTtl < timeToLive.TotalMilliseconds)
-        {
-            return TimeSpan.FromMilliseconds(messageTtl);
-        }
+    private void AddItem(BrokerMessage item)
+    {
+        items.Add(item.SequenceNumber, item);
 
-        return timeToLive;
+        item.Previous = lastItem;
+        if (lastItem is null) firstItem = item;
+        else lastItem.Next = item;
+        lastItem = item;
+    }
+
+    private void RemoveItem(BrokerMessage item)
+    {
+        items.Remove(item.SequenceNumber);
+        item.IsAvailable = false;
+
+        if (item.Previous is null) firstItem = item.Next;
+        else item.Previous.Next = item.Next;
+
+        if (item.Next is null) lastItem = item.Previous;
+        else item.Next.Previous = item.Previous;
+
+        item.Previous = item.Next = null;
     }
 
     public bool TryReEnqueue(AmqpMessage message)
     {
         lock (syncLock)
         {
-            var messageSeqNo = message.GetSequenceNumber();
-            if (!items.TryGetValue(messageSeqNo, out var item) || item.IsLocked || item.IsDeferred)
+            if (!TryGetUnlocked(message, out var item))
             {
                 return false;
             }
 
-            MakeAvailable(messageSeqNo);
+            MakeAvailable(item);
             return true;
         }
     }
 
-    private void MakeAvailable(long messageSeqNo)
+    private bool TryGetUnlocked(AmqpMessage message, [NotNullWhen(true)] out BrokerMessage? item)
     {
-        if (availableItems.Add(messageSeqNo))
+        return items.TryGetValue(message.GetSequenceNumber(), out item) && !item.IsLocked && !item.IsDeferred;
+    }
+
+    private void MakeAvailable(BrokerMessage item)
+    {
+        if (!item.IsAvailable)
         {
+            item.IsAvailable = true;
+            availableItems.Enqueue(item, item.SequenceNumber);
             semaphore.Release();
         }
     }
@@ -180,13 +220,13 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
 
             lock (syncLock)
             {
-                // it's empty when the message was removed before being dequeued
-                if (availableItems.Count > 0)
+                while (availableItems.TryDequeue(out var item, out _))
                 {
-                    var messageSeqNo = availableItems.Min;
-                    availableItems.Remove(messageSeqNo);
-
-                    return items[messageSeqNo].Message;
+                    if (item.IsAvailable)
+                    {
+                        item.IsAvailable = false;
+                        return item.Message;
+                    }
                 }
             }
         }
@@ -196,35 +236,24 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
     {
         lock (syncLock)
         {
-            if (!items.TryGetValue(message.GetSequenceNumber(), out var item) || item.IsLocked || item.IsDeferred)
-            {
-                return Result.Fail();
-            }
-
-            return LockMessage(item, linkName);
+            return TryGetUnlocked(message, out var item) ? LockMessage(item, linkName) : Result.Fail();
         }
     }
 
-    private AmqpMessage LockMessage(BrokerMessage message, string linkName)
+    private AmqpMessage LockMessage(BrokerMessage item, string linkName)
     {
-        var lockedUntil = DateTime.UtcNow + config.LockDuration;
+        var lockedUntil = DateTime.UtcNow + lockDuration;
         var lockToken = Guid.NewGuid();
 
-        // clone it first, so a failure doesn't leave a locked message behind
-        var clonedMessage = message.Message.Clone(true);
-        clonedMessage.DeliveryTag = new ArraySegment<byte>(lockToken.ToByteArray());
-        clonedMessage.MessageAnnotations.Map[AmqpMessageConstants.LockedUntil] = lockedUntil;
-        clonedMessage.DeliveryAnnotations.Map[AmqpMessageConstants.LockToken] = lockToken;
+        // create it first, so a failure doesn't leave a locked message behind
+        var copy = item.Message.CreateLockedCopy(lockToken, lockedUntil);
 
-        var lockedMessage = message.Lock(lockToken, lockedUntil, linkName);
-        lockedItems.TryAdd(lockedMessage);
-        availableItems.Remove(message.SequenceNumber);
-        items[message.SequenceNumber] = lockedMessage;
+        item.IsAvailable = false;
+        lockedItems.TryAdd(item.Lock(lockToken, lockedUntil, linkName));
 
-        logger.LogTrace("add lock {LockId} until {LockedUntil} for message {MessageSeqNo} in subscription {Subscription}",
-            lockToken, lockedUntil.Ticks, message.TraceId, config.FullName);
+        Log.MessageLocked(logger, lockToken, lockedUntil, item.SequenceNumber, name);
 
-        return clonedMessage;
+        return copy;
     }
 
     public bool IsLocked(Guid lockToken, string linkName)
@@ -232,32 +261,30 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
         return lockedItems.TryGet(lockToken, linkName).IsSuccess;
     }
 
-    public Result<DateTime> TryRenewLocks(IReadOnlyCollection<Guid> lockTokens, string linkName)
+    public Result<DateTime> TryRenewLocks(ReadOnlySpan<Guid> lockTokens, string linkName)
     {
         lock (syncLock)
         {
-            if (lockTokens.Count == 0 || !lockTokens.All(x => IsLocked(x, linkName)))
-            {
-                return Result.Fail();
-            }
-
-            var lockedUntil = DateTime.UtcNow + config.LockDuration;
             foreach (var lockToken in lockTokens)
             {
-                var message = lockedItems.TryRemove(lockToken, linkName);
-                // expired after the check
-                if (!message.IsSuccess) return Result.Fail();
-
-                var lockedMessage = message.Value.RenewLock(lockedUntil);
-                lockedItems.TryAdd(lockedMessage);
-                items[lockedMessage.SequenceNumber] = lockedMessage;
+                if (!IsLocked(lockToken, linkName)) return Result.Fail();
             }
 
-            return lockedUntil;
+            var lockedUntil = DateTime.UtcNow + lockDuration;
+            foreach (var lockToken in lockTokens)
+            {
+                var item = lockedItems.TryRemove(lockToken, linkName);
+                // expired after the check
+                if (!item.IsSuccess) return Result.Fail();
+
+                lockedItems.TryAdd(item.Value.RenewLock(lockedUntil));
+            }
+
+            return lockTokens.IsEmpty ? Result.Fail() : lockedUntil;
         }
     }
 
-    public bool TryDeadletter(Guid lockToken, string linkName, MessageProperties? propertiesToModify = null)
+    public bool TryDeadletter(Guid lockToken, string linkName, AmqpMap? propertiesToModify = null)
     {
         if (deadletterQueue is null)
         {
@@ -266,71 +293,74 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
 
         lock (syncLock)
         {
-            var message = lockedItems.TryRemove(lockToken, linkName);
-            if (!message.IsSuccess) return false;
+            var item = lockedItems.TryRemove(lockToken, linkName);
+            if (!item.IsSuccess) return false;
 
-            message.Value.Message.SetApplicationProperties(propertiesToModify);
-            MoveToDeadletter(message.Value, deadletterQueue);
+            item.Value.Message.SetApplicationProperties(propertiesToModify);
+            MoveToDeadletter(item.Value, deadletterQueue);
 
             return true;
         }
     }
 
-    private void MoveToDeadletter(BrokerMessage message, IMessageQueue target)
+    private void MoveToDeadletter(BrokerMessage item, IMessageQueue target)
     {
-        target.Enqueue(message.Message);
-        items.Remove(message.SequenceNumber);
+        target.Enqueue(item.Message);
+        RemoveItem(item);
     }
 
-    public bool TryRelease(Guid lockToken, string linkName, MessageProperties? propertiesToModify = null)
+    public bool TryRelease(Guid lockToken, string linkName, AmqpMap? propertiesToModify = null)
     {
         lock (syncLock)
         {
-            var message = lockedItems.TryRemove(lockToken, linkName);
-            if (!message.IsSuccess) return false;
+            var item = lockedItems.TryRemove(lockToken, linkName);
+            if (!item.IsSuccess) return false;
 
-            message.Value.Message.SetApplicationProperties(propertiesToModify);
-            ReleaseMessage(message.Value);
+            item.Value.Message.SetApplicationProperties(propertiesToModify);
+            ReleaseMessage(item.Value);
 
             return true;
         }
     }
 
-    private void ReleaseMessage(BrokerMessage message)
+    private void ReleaseMessage(BrokerMessage item)
     {
-        items[message.SequenceNumber] = message.Unlock();
+        item.Unlock();
 
-        if (message.IsDeferred)
+        if (item.IsDeferred)
         {
             return;
         }
 
-        message.Message.IncreaseDeliveryCount();
-        logger.LogTrace("increase delivery count to {DeliveryCount} for message {MessageSeqNo} in subscription {Subscription}",
-           message.Message.Header.DeliveryCount, message.TraceId, config.FullName);
+        item.Message.IncreaseDeliveryCount();
+        Log.DeliveryCountIncreased(logger, item.Message.Header.DeliveryCount, item.SequenceNumber, name);
 
-        if (deadletterQueue is not null && message.Message.Header.DeliveryCount >= config.MaxDeliveryCount)
+        if (deadletterQueue is not null && item.Message.Header.DeliveryCount >= maxDeliveryCount)
         {
             logger.LogWarning("message {MessageSeqNo} in subscription {Subscription} has reached the maximum delivery count {MaxDeliveryCount} and will be dead-lettered",
-              message.TraceId, config.FullName, config.MaxDeliveryCount);
+              item.SequenceNumber, name, maxDeliveryCount);
 
-            message.Message.SetApplicationProperties(DeadLetterProperties.Create(
+            item.Message.SetApplicationProperties(DeadLetterProperties.AddTo(
+                null,
                 DeadLetterProperties.MaxDeliveryCountExceeded,
-                $"Message could not be consumed after {config.MaxDeliveryCount} delivery attempts."));
-            MoveToDeadletter(message, deadletterQueue);
+                $"Message could not be consumed after {maxDeliveryCount} delivery attempts."));
+            MoveToDeadletter(item, deadletterQueue);
 
             return;
         }
 
-        MakeAvailable(message.SequenceNumber);
+        MakeAvailable(item);
     }
 
     public bool TryRemove(Guid lockToken, string linkName)
     {
         lock (syncLock)
         {
-            var message = lockedItems.TryRemove(lockToken, linkName);
-            return message.IsSuccess && items.Remove(message.Value.SequenceNumber);
+            var item = lockedItems.TryRemove(lockToken, linkName);
+            if (!item.IsSuccess) return false;
+
+            RemoveItem(item.Value);
+            return true;
         }
     }
 
@@ -338,86 +368,101 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
     {
         lock (syncLock)
         {
-            var messageSeqNo = message.GetSequenceNumber();
-            if (!items.TryGetValue(messageSeqNo, out var item) || item.IsLocked)
+            if (!TryGetUnlocked(message, out var item))
             {
                 return false;
             }
 
-            availableItems.Remove(messageSeqNo);
-            return items.Remove(messageSeqNo);
+            RemoveItem(item);
+            return true;
         }
     }
 
-    public bool TryDefer(Guid lockToken, string linkName, MessageProperties? propertiesToModify = null)
+    public bool TryDefer(Guid lockToken, string linkName, AmqpMap? propertiesToModify = null)
     {
         lock (syncLock)
         {
-            var message = lockedItems.TryRemove(lockToken, linkName);
-            if (!message.IsSuccess) return false;
+            var item = lockedItems.TryRemove(lockToken, linkName);
+            if (!item.IsSuccess) return false;
 
-            var deferredMessage = message.Value.Defer();
-            deferredMessage.Message.SetApplicationProperties(propertiesToModify);
-            deferredMessage.Message.MessageAnnotations.Map[AmqpMessageConstants.MessageState] = (int)MessageState.Deferred;
-            items[deferredMessage.SequenceNumber] = deferredMessage;
+            item.Value.Defer();
+            item.Value.Message.SetApplicationProperties(propertiesToModify);
+            item.Value.Message.SetMessageState(AmqpMessageConstants.DeferredState);
 
             return true;
         }
     }
 
-    public Result<IReadOnlyList<AmqpMessage>> TryLockDeferred(IReadOnlyCollection<long> sequenceNumbers, string linkName)
+    public Result<IReadOnlyList<AmqpMessage>> TryLockDeferred(ReadOnlySpan<long> sequenceNumbers, string linkName)
     {
         lock (syncLock)
         {
-            var messages = GetDeferredMessages(sequenceNumbers);
-            if (!messages.IsSuccess) return Result.Fail();
+            if (!AreDeferred(sequenceNumbers)) return Result.Fail();
 
-            return messages.Value.Select(x => LockMessage(x, linkName)).ToArray();
+            var messages = new AmqpMessage[sequenceNumbers.Length];
+            for (var i = 0; i < messages.Length; i++)
+            {
+                messages[i] = LockMessage(items[sequenceNumbers[i]], linkName);
+            }
+
+            return messages;
         }
     }
 
-    public Result<IReadOnlyList<AmqpMessage>> TryRemoveDeferred(IReadOnlyCollection<long> sequenceNumbers)
+    public Result<IReadOnlyList<AmqpMessage>> TryRemoveDeferred(ReadOnlySpan<long> sequenceNumbers)
     {
         lock (syncLock)
         {
-            var messages = GetDeferredMessages(sequenceNumbers);
-            if (!messages.IsSuccess) return Result.Fail();
+            if (!AreDeferred(sequenceNumbers)) return Result.Fail();
 
-            foreach (var message in messages.Value)
+            var messages = new AmqpMessage[sequenceNumbers.Length];
+            for (var i = 0; i < messages.Length; i++)
             {
-                items.Remove(message.SequenceNumber);
+                var item = items[sequenceNumbers[i]];
+                messages[i] = item.Message.CreateCopy();
+                RemoveItem(item);
             }
 
-            return messages.Value.Select(x => x.Message).ToArray();
+            return messages;
         }
     }
 
-    private Result<BrokerMessage[]> GetDeferredMessages(IReadOnlyCollection<long> sequenceNumbers)
+    private bool AreDeferred(ReadOnlySpan<long> sequenceNumbers)
     {
-        var messages = new List<BrokerMessage>();
-        foreach (var sequenceNumber in sequenceNumbers.Distinct())
+        for (var i = 0; i < sequenceNumbers.Length; i++)
         {
-            if (!items.TryGetValue(sequenceNumber, out var message) || !message.IsDeferred || message.IsLocked)
+            if (!items.TryGetValue(sequenceNumbers[i], out var item)
+                || !item.IsDeferred
+                || item.IsLocked
+                // the same message can't be received twice
+                || sequenceNumbers[..i].Contains(sequenceNumbers[i]))
             {
-                return Result.Fail();
+                return false;
             }
-
-            messages.Add(message);
         }
 
-        return messages.ToArray();
+        return true;
     }
 
     public IReadOnlyList<AmqpMessage> Peek(int maxMessages, long? fromSequenceNumber)
     {
         lock (syncLock)
         {
-            // clone them as the content of a message can be changed after releasing the lock
-            return items
-                .SkipWhile(x => x.Key < fromSequenceNumber)
-                .Take(maxMessages)
-                .Select(x => x.Value.Message.Clone(true))
-                .ToArray();
+            var from = fromSequenceNumber ?? 0;
+            if (!items.TryGetValue(from, out var item))
+            {
+                item = firstItem;
+                while (item is not null && item.SequenceNumber < from) item = item.Next;
+            }
+
+            // copy them as the stored message can be changed after releasing the lock
+            var messages = new List<AmqpMessage>(Math.Clamp(maxMessages, 0, items.Count));
+            for (; item is not null && messages.Count < maxMessages; item = item.Next)
+            {
+                messages.Add(item.Message.CreateCopy());
+            }
+
+            return messages;
         }
     }
 

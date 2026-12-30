@@ -37,6 +37,7 @@ internal sealed class ServerFixture : IDisposable
                     new TopicSubscriptionConfig("Subscription1"),
                     new TopicSubscriptionConfig("Subscription2")
                 }),
+                new TopicConfig("EmptyTopic", []),
                 .. IsolatedQueues.All.Select(x => new TopicConfig(x, new []
                 {
                     new TopicSubscriptionConfig("")
@@ -93,12 +94,15 @@ internal static class IsolatedQueues
     public const string SharedIdentifier = nameof(SharedIdentifier);
     public const string ModifiedProperties = nameof(ModifiedProperties);
     public const string TimeToLive = nameof(TimeToLive);
+    public const string Prefetch = nameof(Prefetch);
+    public const string LargeBody = nameof(LargeBody);
+    public const string Protocol = nameof(Protocol);
 
     public static readonly string[] All =
     [
         Peek, PeekFrom, Renew, Defer, PartialDefer, DeadLetter, DeadLetterPeek, DeadLetterReason, DeadLetterDeferred,
         MaxDelivery, ReplyTo, Batch, MixedCase, Nested, Credit, ReceiveAndDelete, SharedIdentifier,
-        ModifiedProperties, TimeToLive
+        ModifiedProperties, TimeToLive, Prefetch, LargeBody, Protocol
     ];
 }
 

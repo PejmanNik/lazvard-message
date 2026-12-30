@@ -19,38 +19,41 @@ public sealed class Subscription : SubscriptionBase
     // the clients are free to use the same name or identifier for more than one receiver
     protected override string GetConsumerId(SendingAmqpLink link) => Guid.NewGuid().ToString();
 
-    private IEnumerable<Consumer> GetActiveConsumers()
+    /// <summary>
+    /// Find the consumer with the fewest messages in order to distribute messages among all consumers equally
+    /// </summary>
+    private Consumer? GetNextConsumer()
     {
-        // sorting based on received messages in order to distribute messages among all consumers equally
-        return consumers.Values
-            .Where(x => x.HasCredit)
-            .OrderBy(x => x.ReceivedMessages);
-    }
-
-    protected override void ProcessIncomingMessage(AmqpMessage message, CancellationToken stopToken)
-    {
-        logger.LogTrace("process message {MessageSeqNo} in subscription {Subscription}",
-            message.GetTraceId(), config.FullName);
-
-        var delivered = false;
-
-        var activeConsumers = GetActiveConsumers();
-        foreach (var consumer in activeConsumers)
+        Consumer? next = null;
+        foreach (var consumer in Consumers)
         {
-            delivered = consumer.TryToDeliver(message);
-
-            logger.LogTrace("delivering message {MessageSeqNo} in subscription {Subscription} to consumer {Link} was {Status}",
-             message.GetTraceId(), config.FullName, consumer.LinkName, delivered ? "Successful" : "Failed");
-
-            if (delivered)
-                break;
+            if (consumer.HasCredit && (next is null || consumer.ReceivedMessages < next.ReceivedMessages))
+            {
+                next = consumer;
+            }
         }
 
-        // no one has a credit anymore, or the message was removed in the meantime
-        if (!delivered && !messageQueue.TryReEnqueue(message))
+        return next;
+    }
+
+    protected override bool CanProcessMessages() => GetNextConsumer() is not null;
+
+    protected override void ProcessIncomingMessage(AmqpMessage message)
+    {
+        var messageSeqNo = message.GetSequenceNumber();
+
+        while (GetNextConsumer() is { } consumer)
         {
-            logger.LogTrace("message {MessageSeqNo} in subscription {Subscription} is not available anymore",
-                message.GetTraceId(), config.FullName);
+            var result = consumer.TryToDeliver(message);
+            Log.MessageDelivered(logger, messageSeqNo, consumer.LinkName, result);
+
+            // the last credit can be used by another message, try the next consumer
+            if (result != DeliveryResult.NoCredit) return;
+        }
+
+        if (!messageQueue.TryReEnqueue(message))
+        {
+            Log.MessageNotAvailable(logger, messageSeqNo, name);
         }
     }
 }

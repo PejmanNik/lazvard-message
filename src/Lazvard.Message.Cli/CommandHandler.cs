@@ -9,7 +9,7 @@ namespace Lazvard.Message.Cli;
 
 public static class CommandHandler
 {
-    public static Task<int> Handle(string[] args, ILoggerFactory loggerFactory)
+    public static Task<int> Handle(string[] args, Func<LogLevel, ILoggerFactory> createLoggerFactory)
     {
         var rootCommand = new RootCommand("Lazvard Message Command Line");
 
@@ -36,15 +36,16 @@ public static class CommandHandler
                 parsed.GetValue(configOption),
                 parsed.GetValue(silentOption),
                 parsed.GetValue(initConfigOption)),
-            loggerFactory, stopToken));
+            createLoggerFactory, stopToken));
 
         var parseResult = rootCommand.Parse(args);
         return parseResult.InvokeAsync();
     }
 
-    public static async Task<int> RunServer(AMQPServerParameters parameters, ILoggerFactory loggerFactory, CancellationToken stopToken)
+    public static async Task<int> RunServer(AMQPServerParameters parameters, Func<LogLevel, ILoggerFactory> createLoggerFactory, CancellationToken stopToken)
     {
         var (config, certificate) = await AMQPServerHandler.StartAsync(parameters);
+        using var loggerFactory = createLoggerFactory(config.LogLevel);
 
         var nodeFactory = new NodeFactory(loggerFactory, stopToken);
         var server = new Server(nodeFactory, loggerFactory);
@@ -90,7 +91,7 @@ public static class CommandHandler
         return 0;
     }
 
-    private static string BuildConnectionString(CliConfig config)
+    internal static string BuildConnectionString(CliConfig config)
     {
         const string credential = "SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=1;";
 

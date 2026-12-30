@@ -10,7 +10,7 @@ public sealed class Publisher
     private readonly ReceivingAmqpLink link;
     private readonly SubscriptionHandler subscriptionHandler;
     private readonly ILogger logger;
-    private readonly Address? address;
+    private readonly ISubscription? managementSubscription;
     private readonly bool isManagement;
 
     public Publisher(ReceivingAmqpLink link, SubscriptionHandler subscriptionHandler, ILoggerFactory loggerFactory)
@@ -19,8 +19,9 @@ public sealed class Publisher
         this.subscriptionHandler = subscriptionHandler;
         logger = loggerFactory.CreateLogger<Publisher>();
 
-        address = (link.Settings.Target as Target)?.Address;
+        var address = (link.Settings.Target as Target)?.Address;
         isManagement = address is not null && AddressParser.Parse(address).IsManagement;
+        managementSubscription = isManagement ? subscriptionHandler.GetSubscription(address!) : null;
 
         this.link.RegisterMessageListener(OnMessage);
     }
@@ -48,9 +49,7 @@ public sealed class Publisher
     private void ProcessManagementRequest(AmqpMessage message)
     {
         var replyTo = message.Properties?.ReplyTo;
-        var subscription = subscriptionHandler.GetSubscription(address!);
-
-        if (subscription is null || replyTo is null || !subscription.HasAddress(replyTo))
+        if (managementSubscription is null || replyTo is null || !managementSubscription.HasAddress(replyTo))
         {
             link.RejectMessage(message, new AmqpException(AmqpErrorCode.NotAllowed,
                 $"Can't find the reply link with address '{replyTo}'"));
@@ -58,14 +57,13 @@ public sealed class Publisher
             return;
         }
 
-        subscription.Write(message);
+        managementSubscription.Write(message);
         link.AcceptMessage(message, true);
     }
 
     private void ProcessMessage(AmqpMessage message)
     {
-        var subscriptions = subscriptionHandler.GetMessageSubscription().ToArray();
-        if (subscriptions.Length == 0)
+        if (subscriptionHandler.MessageSubscriptions.Length == 0)
         {
             logger.LogWarning("There is no subscriber in the topic '{Link}'", link.Name);
             link.RejectMessage(message, new AmqpException(AmqpErrorCode.NotAllowed,
@@ -74,16 +72,26 @@ public sealed class Publisher
             return;
         }
 
-        // unpack everything before writing, a batch should be accepted or rejected as a whole
-        var messages = message.Unbatch();
-        foreach (var item in messages)
+        if (message.MessageFormat == AmqpConstants.AmqpBatchedMessageFormat)
         {
-            foreach (var subscription in subscriptions)
+            foreach (var item in message.Unbatch())
             {
-                subscription.Write(item);
+                Write(item);
             }
+        }
+        else
+        {
+            Write(message);
         }
 
         link.AcceptMessage(message, true);
+    }
+
+    private void Write(AmqpMessage message)
+    {
+        foreach (var subscription in subscriptionHandler.MessageSubscriptions)
+        {
+            subscription.Write(message);
+        }
     }
 }

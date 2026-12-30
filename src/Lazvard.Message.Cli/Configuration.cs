@@ -1,6 +1,7 @@
 ﻿using Iso8601DurationHelper;
 using Lazvard.Message.Amqp.Server;
 using Lazvard.Message.Amqp.Server.Helpers;
+using Microsoft.Extensions.Logging;
 using Tommy;
 
 namespace Lazvard.Message.Cli;
@@ -10,6 +11,7 @@ public class CliConfig : BrokerConfig
     public string CertificatePath { get; set; } = string.Empty;
     public string CertificatePassword { get; set; } = string.Empty;
     public bool UseHttps { get; set; } = false;
+    public LogLevel LogLevel { get; set; } = LogLevel.Information;
 }
 
 internal static class ConfigurationSections
@@ -22,6 +24,7 @@ internal static class ConfigurationSections
 public sealed class Configuration
 {
     private const string defaultName = "config.toml";
+    private static readonly string logLevelNames = string.Join(", ", Enum.GetNames<LogLevel>());
     private static readonly string userConfigPath =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".lazvard");
 
@@ -64,6 +67,11 @@ public sealed class Configuration
                 {
                     Value = config.CertificatePassword,
                     Comment = "The certificate password, optional"
+                },
+                [nameof(CliConfig.LogLevel)] = new TomlString
+                {
+                    Value = config.LogLevel.ToString(),
+                    Comment = $"The minimum log level: {logLevelNames}. Trace logs every message, default is Information"
                 },
             },
             [ConfigurationSections.AMQP] =
@@ -253,6 +261,7 @@ public sealed class Configuration
             UseHttps = ReadBoolean(server, nameof(CliConfig.UseHttps), defaults.UseHttps),
             CertificatePath = ReadString(server, nameof(CliConfig.CertificatePath), defaults.CertificatePath),
             CertificatePassword = ReadString(server, nameof(CliConfig.CertificatePassword), defaults.CertificatePassword),
+            LogLevel = ReadLogLevel(server, nameof(CliConfig.LogLevel), defaults.LogLevel),
             ConnectionIdleTimeOut = (uint)ReadInteger(amqp, nameof(BrokerConfig.ConnectionIdleTimeOut), defaults.ConnectionIdleTimeOut, 1, uint.MaxValue),
             // 512 is the minimum that is allowed by AMQP
             MaxFrameSize = (uint)ReadInteger(amqp, nameof(BrokerConfig.MaxFrameSize), defaults.MaxFrameSize, 512, uint.MaxValue),
@@ -319,6 +328,16 @@ public sealed class Configuration
         return node[key].IsString
             ? node[key].AsString.Value
             : throw new FormatException($"'{key}' should be a string");
+    }
+
+    private static LogLevel ReadLogLevel(TomlNode node, string key, LogLevel defaultValue)
+    {
+        var text = ReadString(node, key, defaultValue.ToString());
+
+        // TryParse accepts numbers too, even if they are not defined
+        return Enum.GetNames<LogLevel>().Contains(text, StringComparer.OrdinalIgnoreCase)
+            ? Enum.Parse<LogLevel>(text, true)
+            : throw new FormatException($"'{key}' should be one of {logLevelNames}");
     }
 
     private static bool ReadBoolean(TomlNode node, string key, bool defaultValue)

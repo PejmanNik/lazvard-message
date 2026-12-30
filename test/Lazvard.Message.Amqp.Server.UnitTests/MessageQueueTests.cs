@@ -98,6 +98,109 @@ public class MessageQueueTests
     }
 
     [Fact]
+    public async Task Peek_AfterRemovingMessages_KeepsTheOrder()
+    {
+        using var queue = CreateQueue();
+        for (var i = 0; i < 5; i++) queue.Enqueue(CreateMessage());
+
+        var locks = new List<Guid>();
+        for (var i = 0; i < 5; i++) locks.Add(await LockNextAsync(queue));
+
+        long[] PeekFrom(long? from, int max = 10) => queue.Peek(max, from)
+            .Select(x => (long)x.MessageAnnotations.Map["x-opt-sequence-number"]).ToArray();
+
+        // from the middle, the start and the end of the list
+        Assert.True(queue.TryRemove(locks[2], link));
+        Assert.Equal([1, 2, 4, 5], PeekFrom(null));
+        Assert.Equal([4, 5], PeekFrom(3));
+        Assert.Equal([2, 4], PeekFrom(2, 2));
+
+        Assert.True(queue.TryRemove(locks[0], link));
+        Assert.True(queue.TryRemove(locks[4], link));
+        Assert.Equal([2, 4], PeekFrom(0));
+
+        queue.Enqueue(CreateMessage());
+        Assert.Equal([2, 4, 6], PeekFrom(0));
+        Assert.Empty(PeekFrom(7));
+        Assert.Empty(PeekFrom(0, 0));
+    }
+
+    [Fact]
+    public async Task Dequeue_RemovedMessage_IsSkipped()
+    {
+        using var queue = CreateQueue();
+        queue.Enqueue(CreateMessage());
+        queue.Enqueue(CreateMessage());
+
+        var first = queue.Peek(1, null)[0];
+        Assert.True(queue.TryRemove(first));
+        Assert.False(queue.TryRemove(first));
+        Assert.False(queue.TryLock(first, link).IsSuccess);
+
+        var message = await queue.DequeueAsync();
+        Assert.Equal(2L, message.MessageAnnotations.Map["x-opt-sequence-number"]);
+    }
+
+    [Fact]
+    public async Task Deferred_SameSequenceNumberTwice_ReturnsFailure()
+    {
+        using var queue = CreateQueue();
+        queue.Enqueue(CreateMessage());
+        Assert.True(queue.TryDefer(await LockNextAsync(queue), link));
+
+        Assert.False(queue.TryLockDeferred([1, 1], link).IsSuccess);
+        Assert.False(queue.TryRemoveDeferred([1, 1]).IsSuccess);
+        Assert.True(queue.TryLockDeferred([1], link).IsSuccess);
+        Assert.False(queue.TryLockDeferred([1], link).IsSuccess);
+    }
+
+    [Fact]
+    public async Task TryDeadletter_WithoutDeadletterQueue_KeepsTheLock()
+    {
+        using var queue = CreateQueue();
+        queue.Enqueue(CreateMessage());
+        var lockToken = await LockNextAsync(queue);
+
+        Assert.False(queue.TryDeadletter(lockToken, link));
+        Assert.True(queue.IsLocked(lockToken, link));
+    }
+
+    [Fact]
+    public async Task ConcurrentUse_DeliversEveryMessageOnce()
+    {
+        const int count = 2000;
+        using var queue = CreateQueue();
+        var received = new System.Collections.Concurrent.ConcurrentBag<string>();
+
+        var writer = Task.Run(() =>
+        {
+            for (var i = 0; i < count; i++)
+            {
+                var message = CreateMessage();
+                message.Properties.MessageId = i.ToString();
+                queue.Enqueue(message);
+            }
+        });
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var remaining = count;
+        var readers = Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+        {
+            while (Interlocked.Decrement(ref remaining) >= 0)
+            {
+                var locked = queue.TryLock(await queue.DequeueAsync(timeout.Token), link).Value!;
+                received.Add(locked.Properties.MessageId.ToString()!);
+                Assert.True(queue.TryRemove(new Guid(locked.DeliveryTag.Array!), link));
+            }
+        }));
+        await Task.WhenAll(readers.Append(writer));
+
+        Assert.Equal(count, received.Distinct().Count());
+        Assert.Equal(count, received.Count);
+        Assert.Empty(queue.Peek(1, null));
+    }
+
+    [Fact]
     public async Task CompleteWhileExpiring_NeverBringsTheMessageBack()
     {
         const int count = 200;

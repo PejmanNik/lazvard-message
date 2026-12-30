@@ -44,6 +44,45 @@ public class SettlementTests : IClientFixture
     }
 
     [Fact]
+    public async Task Receive_WaitingWithManyCredits_GetsAllOfTheMessages()
+    {
+        await using var receiver = client.CreateReceiver(IsolatedQueues.Prefetch, new ServiceBusReceiverOptions { PrefetchCount = 100 });
+        Assert.Null(await receiver.ReceiveMessageAsync(TimeSpan.FromMilliseconds(100)));
+
+        await using var sender = client.CreateSender(IsolatedQueues.Prefetch);
+        await sender.SendMessagesAsync(Enumerable.Range(0, 100).Select(x => new ServiceBusMessage(x.ToString())));
+
+        var bodies = new HashSet<string>();
+        while (bodies.Count < 100 && await receiver.ReceiveMessageAsync(waitTime) is { } message)
+        {
+            Assert.True(bodies.Add(message.Body.ToString()));
+            await receiver.CompleteMessageAsync(message);
+        }
+
+        Assert.Equal(100, bodies.Count);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(500_000)]
+    public async Task Receive_KeepsTheBodyAfterAbandon(int size)
+    {
+        var body = new byte[size];
+        Random.Shared.NextBytes(body);
+        await SendAsync(IsolatedQueues.LargeBody, new ServiceBusMessage(body));
+
+        await using var receiver = client.CreateReceiver(IsolatedQueues.LargeBody);
+        var message = await receiver.ReceiveMessageAsync(waitTime);
+        Assert.Equal(body, message.Body.ToArray());
+        await receiver.AbandonMessageAsync(message);
+
+        message = await receiver.ReceiveMessageAsync(waitTime);
+        Assert.Equal(body, message.Body.ToArray());
+        Assert.Equal(2, message.DeliveryCount);
+        await receiver.CompleteMessageAsync(message);
+    }
+
+    [Fact]
     public async Task ReceiveAndDelete_RemovesTheMessage()
     {
         await SendAsync(IsolatedQueues.ReceiveAndDelete, new ServiceBusMessage("a"));

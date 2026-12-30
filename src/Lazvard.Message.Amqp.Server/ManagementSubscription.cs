@@ -30,10 +30,11 @@ public sealed class ManagementSubscription : SubscriptionBase
     // the reply can be sent without waiting for the credit
     protected override bool CanProcessMessages() => true;
 
-    protected override void ProcessIncomingMessage(AmqpMessage message, CancellationToken stopToken)
+    protected override void ProcessIncomingMessage(AmqpMessage message)
     {
         // a request is processed only once
         messageQueue.TryRemove(message);
+        message = message.CreateReadableCopy();
 
         try
         {
@@ -48,7 +49,7 @@ public sealed class ManagementSubscription : SubscriptionBase
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "error in processing the management message {MessageSeqNo}", message.GetTraceId());
+            logger.LogError(ex, "error in processing the management message {MessageSeqNo}", message.GetSequenceNumber());
             DeliverMessage(ResponseMessageBuilder.Failed(AmqpResponseStatusCode.InternalServerError)
                 .WithError(AmqpErrorCode.InternalError, ex.Message)
                 .ReplyTo(message)
@@ -80,7 +81,7 @@ public sealed class ManagementSubscription : SubscriptionBase
         }
     }
 
-    private bool TryHandleDisposition(string status, Guid lockToken, string linkName, KeyValuePair<string, object>[] properties)
+    private bool TryHandleDisposition(string status, Guid lockToken, string linkName, AmqpMap? properties)
     {
         return status switch
         {
@@ -105,15 +106,18 @@ public sealed class ManagementSubscription : SubscriptionBase
             return;
         }
 
-        var properties = message.ReadAsMap<AmqpMap>(ManagementConstants.Properties.PropertiesToModify).Value
-            .ToProperties()
-            .Concat(DeadLetterProperties.Create(
-                message.ReadAsMap<string>(ManagementConstants.Properties.DeadLetterReason).Value,
-                message.ReadAsMap<string>(ManagementConstants.Properties.DeadLetterDescription).Value))
-            .ToArray();
+        var properties = DeadLetterProperties.AddTo(
+            message.ReadAsMap<AmqpMap>(ManagementConstants.Properties.PropertiesToModify).Value,
+            message.ReadAsMap<string>(ManagementConstants.Properties.DeadLetterReason).Value,
+            message.ReadAsMap<string>(ManagementConstants.Properties.DeadLetterDescription).Value);
 
         // don't settle any of the messages if one of the locks is lost
-        var isSettled = lockTokens.Value.All(x => subjectMessageQueue.IsLocked(x, linkName));
+        var isSettled = true;
+        foreach (var lockToken in lockTokens.Value)
+        {
+            isSettled &= subjectMessageQueue.IsLocked(lockToken, linkName);
+        }
+
         foreach (var lockToken in isSettled ? lockTokens.Value : [])
         {
             isSettled &= TryHandleDisposition(status.Value, lockToken, linkName, properties);
@@ -234,14 +238,14 @@ public sealed class ManagementSubscription : SubscriptionBase
     {
         var replyTo = message.Properties.To?.ToString() ?? "";
 
-        if (!consumers.TryGetValue(replyTo, out var consumer))
+        if (!TryGetConsumer(replyTo, out var consumer))
         {
-            logger.LogError("can't find the reply link {ReplyTo} in subscription {Subscription}", replyTo, config.FullName);
+            logger.LogError("can't find the reply link {ReplyTo} in subscription {Subscription}", replyTo, name);
             return;
         }
 
         consumer.SendResponse(message);
         logger.LogTrace("delivered management response to {Link} in subscription {Subscription}",
-            consumer.LinkName, config.FullName);
+            consumer.LinkName, name);
     }
 }
