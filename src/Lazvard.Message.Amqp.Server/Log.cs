@@ -1,6 +1,4 @@
-﻿using Microsoft.Extensions.Logging;
-
-namespace Lazvard.Message.Amqp.Server;
+﻿namespace Lazvard.Message.Amqp.Server;
 
 /// <summary>
 /// The logs that are written for every message, they don't allocate anything when the level is disabled

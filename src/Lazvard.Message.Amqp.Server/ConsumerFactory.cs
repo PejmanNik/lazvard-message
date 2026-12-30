@@ -1,7 +1,4 @@
-﻿using Microsoft.Azure.Amqp;
-using Microsoft.Extensions.Logging;
-
-namespace Lazvard.Message.Amqp.Server;
+﻿namespace Lazvard.Message.Amqp.Server;
 
 public class ConsumerFactory
 {

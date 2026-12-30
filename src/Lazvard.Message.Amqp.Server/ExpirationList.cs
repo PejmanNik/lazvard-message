@@ -1,6 +1,4 @@
-﻿using Lazvard.Message.Amqp.Server.Helpers;
-
-namespace Lazvard.Message.Amqp.Server;
+﻿namespace Lazvard.Message.Amqp.Server;
 
 interface IExpirationList
 {
@@ -19,20 +17,23 @@ public class ExpirationList : IExpirationList
 {
     private static readonly TimeSpan maxDelay = TimeSpan.FromDays(1);
 
-    private readonly object syncLock = new();
+    private readonly Lock syncLock = new();
     private readonly Dictionary<(Guid, string), BrokerMessage> items = [];
     // can have stale entries for the removed or renewed messages, they are ignored when they are due
     private readonly PriorityQueue<(Guid, string), DateTime> expirations = new();
     private readonly Action<BrokerMessage> onExpiration;
-    private readonly Timer timer;
+    private readonly TimeProvider timeProvider;
+    private readonly ITimer timer;
     private readonly CancellationToken stopToken;
 
-    public ExpirationList(Action<BrokerMessage> onExpiration, CancellationToken stopToken)
+    public ExpirationList(Action<BrokerMessage> onExpiration, TimeProvider timeProvider, CancellationToken stopToken)
     {
         this.onExpiration = onExpiration;
+        this.timeProvider = timeProvider;
         this.stopToken = stopToken;
 
-        timer = new Timer(_ => ReportExpiredItems());
+        timer = timeProvider.CreateTimer(
+            _ => ReportExpiredItems(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         stopToken.Register(timer.Dispose);
     }
 
@@ -94,7 +95,9 @@ public class ExpirationList : IExpirationList
         }
     }
 
-    private static bool IsExpired(BrokerMessage message) => message.LockedUntil <= DateTime.UtcNow;
+    private DateTime UtcNow => timeProvider.GetUtcNow().UtcDateTime;
+
+    private bool IsExpired(BrokerMessage message) => message.LockedUntil <= UtcNow;
 
     private void ReportExpiredItems()
     {
@@ -102,7 +105,7 @@ public class ExpirationList : IExpirationList
 
         lock (syncLock)
         {
-            while (expirations.TryPeek(out var key, out var expiration) && expiration <= DateTime.UtcNow)
+            while (expirations.TryPeek(out var key, out var expiration) && expiration <= UtcNow)
             {
                 expirations.Dequeue();
 
@@ -130,7 +133,7 @@ public class ExpirationList : IExpirationList
             return;
         }
 
-        var delay = Math.Ceiling((earliest - DateTime.UtcNow).TotalMilliseconds);
+        var delay = Math.Ceiling((earliest - UtcNow).TotalMilliseconds);
         timer.Change(
             TimeSpan.FromMilliseconds(Math.Clamp(delay, 1, maxDelay.TotalMilliseconds)),
             Timeout.InfiniteTimeSpan);

@@ -14,9 +14,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "10.x"
+          dotnet-version: "11.x"
       - name: run tests
-        run: dotnet test Lazvard.Message.sln
+        run: dotnet test Lazvard.Message.slnx
 
   build:
     needs: test
@@ -25,13 +25,13 @@ jobs:
       contents: write
     strategy:
       matrix:
-        rid: [win-x64, win-arm64, linux-x64, linux-arm, osx-x64, osx-arm64]
+        rid: [win-x64, win-arm64, linux-x64, linux-arm, osx-arm64]
     name: Build for ${{ matrix.rid }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "10.x"
+          dotnet-version: "11.x"
 
       - name: publish app for ${{ matrix.rid }}
         run: dotnet publish src/Lazvard.Message.Cli -r ${{ matrix.rid }} -c Release -o ./publish /p:DebugType=None /p:DebugSymbols=false
@@ -67,7 +67,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "10.x"
+          dotnet-version: "11.x"
       - name: build app
         run: dotnet build src/Lazvard.Message.Amqp.Server -c Release -o ./publish/
       - name: Nuget Push

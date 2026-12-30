@@ -1,7 +1,7 @@
 ﻿using Iso8601DurationHelper;
-using Microsoft.Azure.Amqp;
-using Microsoft.Azure.Amqp.Framing;
-using Microsoft.Extensions.Logging.Abstractions;
+using Lazvard.Message.Amqp.Server.Constants;
+using Lazvard.Message.Amqp.Server.Helpers;
+using Microsoft.Extensions.Time.Testing;
 
 namespace Lazvard.Message.Amqp.Server.UnitTests;
 
@@ -9,11 +9,24 @@ public class MessageQueueTests
 {
     private const string link = "link";
 
-    private static MessageQueue CreateQueue(IMessageQueue? deadletterQueue = null, uint lockSeconds = 60) => new(
-        new TopicSubscriptionConfig("sub") { LockDuration = Duration.FromSeconds(lockSeconds), MaxDeliveryCount = 2 },
+    private static readonly TimeSpan lockDuration = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan timeToLive = TimeSpan.FromHours(1);
+
+    private readonly FakeTimeProvider timeProvider = new();
+
+    private DateTime UtcNow => timeProvider.GetUtcNow().UtcDateTime;
+
+    private MessageQueue CreateQueue(IMessageQueue? deadletterQueue = null) => new(
+        new TopicSubscriptionConfig("sub")
+        {
+            LockDuration = Duration.FromSeconds((uint)lockDuration.TotalSeconds),
+            TimeToLive = Duration.FromSeconds((uint)timeToLive.TotalSeconds),
+            MaxDeliveryCount = 2
+        },
         CancellationToken.None,
         deadletterQueue,
-        NullLoggerFactory.Instance);
+        NullLoggerFactory.Instance,
+        timeProvider);
 
     private static AmqpMessage CreateMessage() => AmqpMessage.Create(new AmqpValue { Value = "body" });
 
@@ -24,7 +37,9 @@ public class MessageQueueTests
         var locked = queue.TryLock(message, link);
         Assert.True(locked.IsSuccess);
 
-        return new Guid(locked.Value.DeliveryTag.Array!);
+        Assert.True(locked.Value.TryGetLockToken(out var lockToken));
+
+        return lockToken;
     }
 
     [Fact]
@@ -56,16 +71,82 @@ public class MessageQueueTests
     [Fact]
     public async Task Settle_ExpiredLock_ReturnsFailureAndRequeuesOnTime()
     {
-        using var queue = CreateQueue(lockSeconds: 1);
+        using var queue = CreateQueue();
+        queue.Enqueue(CreateMessage());
+        var lockToken = await LockNextAsync(queue);
+        var next = queue.DequeueAsync().AsTask();
+
+        timeProvider.Advance(lockDuration - TimeSpan.FromMilliseconds(1));
+        Assert.True(queue.IsLocked(lockToken, link));
+        Assert.False(next.IsCompleted);
+
+        // the lock should not live longer than its duration
+        timeProvider.Advance(TimeSpan.FromMilliseconds(1));
+        var released = await next.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(1u, released.Header.DeliveryCount);
+        Assert.False(queue.TryRemove(lockToken, link));
+        Assert.Single(queue.Peek(10, null));
+    }
+
+    [Fact]
+    public async Task LockExpiration_MaxDeliveryCountReached_DeadlettersTheMessage()
+    {
+        using var deadletterQueue = CreateQueue();
+        using var queue = CreateQueue(deadletterQueue);
+        queue.Enqueue(CreateMessage());
+
+        await LockNextAsync(queue);
+        timeProvider.Advance(lockDuration);
+        Assert.Empty(deadletterQueue.Peek(10, null));
+
+        await LockNextAsync(queue);
+        timeProvider.Advance(lockDuration);
+        Assert.Empty(queue.Peek(10, null));
+        Assert.Single(deadletterQueue.Peek(10, null));
+    }
+
+    [Fact]
+    public async Task TryRenewLocks_ExtendsTheLockFromNow()
+    {
+        using var queue = CreateQueue();
         queue.Enqueue(CreateMessage());
         var lockToken = await LockNextAsync(queue);
 
-        // the lock should not live longer than its duration
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(1400));
-        await queue.DequeueAsync(timeout.Token);
+        timeProvider.Advance(lockDuration / 2);
+        var lockedUntil = queue.TryRenewLocks([lockToken], link);
+        Assert.True(lockedUntil.IsSuccess);
+        Assert.Equal(UtcNow + lockDuration, lockedUntil.Value);
 
-        Assert.False(queue.TryRemove(lockToken, link));
-        Assert.Single(queue.Peek(10, null));
+        // the first lock would be expired by now
+        timeProvider.Advance(lockDuration - TimeSpan.FromMilliseconds(1));
+        Assert.True(queue.IsLocked(lockToken, link));
+
+        timeProvider.Advance(TimeSpan.FromMilliseconds(1));
+        Assert.False(queue.IsLocked(lockToken, link));
+        Assert.False(queue.TryRenewLocks([lockToken], link).IsSuccess);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(60_000u)]
+    public async Task EnqueueAndLock_UseTheTimeProvider(uint? messageTtl)
+    {
+        using var queue = CreateQueue();
+        timeProvider.Advance(TimeSpan.FromDays(1));
+        var enqueuedTime = UtcNow;
+        var message = CreateMessage();
+        if (messageTtl is not null) message.Header.Ttl = messageTtl;
+        queue.Enqueue(message);
+
+        timeProvider.Advance(TimeSpan.FromSeconds(10));
+        var locked = queue.TryLock(await queue.DequeueAsync(), link).Value!;
+
+        var expectedTtl = messageTtl is { } ttl ? TimeSpan.FromMilliseconds(ttl) : timeToLive;
+        Assert.Equal(enqueuedTime, locked.MessageAnnotations.Map[AmqpMessageConstants.EnqueuedTime]);
+        Assert.Equal(enqueuedTime, locked.Properties.CreationTime);
+        Assert.Equal(enqueuedTime + expectedTtl, locked.Properties.AbsoluteExpiryTime);
+        Assert.Equal(UtcNow + lockDuration, locked.MessageAnnotations.Map[AmqpMessageConstants.LockedUntil]);
     }
 
     [Fact]
@@ -190,7 +271,8 @@ public class MessageQueueTests
             {
                 var locked = queue.TryLock(await queue.DequeueAsync(timeout.Token), link).Value!;
                 received.Add(locked.Properties.MessageId.ToString()!);
-                Assert.True(queue.TryRemove(new Guid(locked.DeliveryTag.Array!), link));
+                Assert.True(locked.TryGetLockToken(out var lockToken));
+                Assert.True(queue.TryRemove(lockToken, link));
             }
         }));
         await Task.WhenAll(readers.Append(writer));
@@ -204,7 +286,7 @@ public class MessageQueueTests
     public async Task CompleteWhileExpiring_NeverBringsTheMessageBack()
     {
         const int count = 200;
-        using var queue = CreateQueue(lockSeconds: 1);
+        using var queue = CreateQueue();
         var locks = new List<Guid>();
         for (var i = 0; i < count; i++)
         {
@@ -212,16 +294,24 @@ public class MessageQueueTests
             locks.Add(await LockNextAsync(queue));
         }
 
-        // settle them around the expiration time
-        await Task.Delay(900);
+        // settle them while the locks are expiring
         var completed = 0;
-        foreach (var chunk in locks.Chunk(10))
+        using var barrier = new Barrier(5);
+        var expire = Task.Run(() =>
         {
-            completed += chunk.AsParallel().Count(x => queue.TryRemove(x, link));
-            await Task.Delay(10);
-        }
+            barrier.SignalAndWait();
+            timeProvider.Advance(lockDuration);
+        });
+        var complete = locks.Chunk(count / 4).Select(chunk => Task.Run(() =>
+        {
+            barrier.SignalAndWait();
+            foreach (var lockToken in chunk)
+            {
+                if (queue.TryRemove(lockToken, link)) Interlocked.Increment(ref completed);
+            }
+        }));
+        await Task.WhenAll(complete.Append(expire));
 
-        await Task.Delay(300);
         Assert.Equal(count - completed, queue.Peek(count, null).Count);
     }
 }

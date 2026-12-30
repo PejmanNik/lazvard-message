@@ -1,6 +1,4 @@
-﻿using Microsoft.Azure.Amqp;
-
-namespace Lazvard.Message.Amqp.Server;
+﻿namespace Lazvard.Message.Amqp.Server;
 
 public interface INode
 {

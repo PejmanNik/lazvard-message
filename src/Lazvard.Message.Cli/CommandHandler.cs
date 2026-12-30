@@ -1,7 +1,6 @@
 ﻿using Lazvard.Message.Amqp.Server;
 using Lazvard.Message.Amqp.Server.Helpers;
 using Microsoft.Azure.Amqp;
-using Microsoft.Extensions.Logging;
 using Spectre.Console;
 using System.CommandLine;
 

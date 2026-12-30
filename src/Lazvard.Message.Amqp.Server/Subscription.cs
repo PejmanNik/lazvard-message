@@ -1,8 +1,4 @@
-﻿using Lazvard.Message.Amqp.Server.Helpers;
-using Microsoft.Azure.Amqp;
-using Microsoft.Extensions.Logging;
-
-namespace Lazvard.Message.Amqp.Server;
+﻿namespace Lazvard.Message.Amqp.Server;
 
 public sealed class Subscription : SubscriptionBase
 {

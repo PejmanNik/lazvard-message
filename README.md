@@ -14,7 +14,7 @@ podman run -p 5671:5671 -v ./config:/App/config pejmann/lazvard-message
 
 ### Manual Build
 
-You need to have .NET 10 installed on your operating system to run this project. You can download it from [here](https://dotnet.microsoft.com/en-us/download).
+You need to have .NET 11 installed on your operating system to run this project. You can download it from [here](https://dotnet.microsoft.com/en-us/download).
 
 
 Since this application is not signed, you may encounter issues running it. The simplest way to run the project is to clone and build it on your operating system:

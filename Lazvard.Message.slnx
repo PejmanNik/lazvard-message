@@ -1,0 +1,28 @@
+<Solution>
+  <Configurations>
+    <BuildType Name="Debug" />
+    <BuildType Name="Release" />
+    <BuildType Name="Signed" />
+  </Configurations>
+  <Folder Name="/.github/" />
+  <Folder Name="/.github/workflows/">
+    <File Path=".github/workflows/release.yml" />
+  </Folder>
+  <Folder Name="/Solution Items/" />
+  <Folder Name="/src/">
+    <Project Path="src/Lazvard.Message.Amqp.Server/Lazvard.Message.Amqp.Server.csproj">
+      <BuildType Solution="Signed|*" Project="Release" />
+    </Project>
+    <Project Path="src/Lazvard.Message.Cli/Lazvard.Message.Cli.csproj">
+      <BuildType Solution="Signed|*" Project="Release" />
+    </Project>
+  </Folder>
+  <Folder Name="/test/">
+    <Project Path="test/Lazvard.Message.Amqp.Server.IntegrationTests/Lazvard.Message.Amqp.Server.IntegrationTests.csproj">
+      <BuildType Solution="Signed|*" Project="Debug" />
+    </Project>
+    <Project Path="test/Lazvard.Message.Amqp.Server.UnitTests/Lazvard.Message.Amqp.Server.UnitTests.csproj">
+      <BuildType Solution="Signed|*" Project="Debug" />
+    </Project>
+  </Folder>
+</Solution>

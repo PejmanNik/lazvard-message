@@ -1,5 +1,4 @@
 ﻿using Lazvard.Message.Amqp.Server.Constants;
-using Microsoft.Extensions.Logging;
 
 namespace Lazvard.Message.Amqp.Server;
 
@@ -7,11 +6,14 @@ public class NodeFactory
 {
     private readonly ILoggerFactory loggerFactory;
     private readonly CancellationToken stopToken;
+    private readonly TimeProvider timeProvider;
 
-    public NodeFactory(ILoggerFactory loggerFactory, CancellationToken stopToken)
+    /// <param name="timeProvider">The source of the current time and the timers, the default is the system clock</param>
+    public NodeFactory(ILoggerFactory loggerFactory, CancellationToken stopToken, TimeProvider? timeProvider = null)
     {
         this.loggerFactory = loggerFactory;
         this.stopToken = stopToken;
+        this.timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     protected virtual IEnumerable<ISubscription> CreateSubscriptions(TopicSubscriptionConfig config)
@@ -20,12 +22,12 @@ public class NodeFactory
 
         var deadletterConfig = new TopicSubscriptionConfig($"{config.Name}/{SubscriptionConstants.DeadletterQueue}")
             .SetTopicName(config.TopicName);
-        var deadletterMessageQueue = new MessageQueue(config, stopToken, null, loggerFactory);
+        var deadletterMessageQueue = new MessageQueue(config, stopToken, null, loggerFactory, timeProvider);
         var deadletterQueue = new Subscription(deadletterConfig, deadletterMessageQueue, consumerFactory, loggerFactory, stopToken);
         yield return deadletterQueue;
         yield return CreateManagementSubscription(deadletterConfig, deadletterMessageQueue, consumerFactory);
 
-        var messageQueue = new MessageQueue(config, stopToken, deadletterMessageQueue, loggerFactory);
+        var messageQueue = new MessageQueue(config, stopToken, deadletterMessageQueue, loggerFactory, timeProvider);
         var subscription = new Subscription(config, messageQueue, consumerFactory, loggerFactory, stopToken);
         yield return subscription;
 
@@ -43,7 +45,7 @@ public class NodeFactory
         return new ManagementSubscription(
             subjectMessageQueue,
             managementConfig,
-            new MessageQueue(managementConfig, stopToken, null, loggerFactory),
+            new MessageQueue(managementConfig, stopToken, null, loggerFactory, timeProvider),
             consumerFactory,
             loggerFactory,
             stopToken);

@@ -1,6 +1,4 @@
-﻿using Microsoft.Azure.Amqp;
-using Microsoft.Azure.Amqp.Framing;
-using Microsoft.Extensions.Logging.Abstractions;
+﻿using Lazvard.Message.Amqp.Server.Helpers;
 
 namespace Lazvard.Message.Amqp.Server.UnitTests;
 
@@ -43,7 +41,9 @@ public class AllocationTests
         for (var i = 0; i < count; i++) queue.Enqueue(message);
 
         return Enumerable.Range(0, count)
-            .Select(_ => new Guid(queue.TryLock(queue.DequeueAsync().Result, link).Value!.DeliveryTag.Array!))
+            .Select(_ => queue.TryLock(queue.DequeueAsync().Result, link).Value!.TryGetLockToken(out var lockToken)
+                ? lockToken
+                : throw new InvalidOperationException("The message is not locked"))
             .ToArray();
     }
 
@@ -71,5 +71,16 @@ public class AllocationTests
 
         Assert.InRange(Measure(_ => queue.Enqueue(message)), 0, 3500);
         Assert.InRange(Measure(_ => queue.TryLock(queue.DequeueAsync().Result, link).Value!.GetPayload()), 0, 4000);
+    }
+
+    [Fact]
+    public void StoreMultipleSections_CopiesTheBodyOnlyOnceMore()
+    {
+        const int size = 10_000;
+        var message = AmqpMessage.Create(Enumerable.Range(0, 3)
+            .Select(_ => new Data { Value = new ArraySegment<byte>(new byte[size]) }));
+
+        // one copy to encode the sections and one to merge them
+        Assert.InRange(Measure(_ => message.CreateStoredMessage()), 0, 2.5 * 3 * size);
     }
 }

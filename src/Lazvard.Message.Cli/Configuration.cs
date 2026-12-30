@@ -1,7 +1,6 @@
 ﻿using Iso8601DurationHelper;
 using Lazvard.Message.Amqp.Server;
 using Lazvard.Message.Amqp.Server.Helpers;
-using Microsoft.Extensions.Logging;
 using Tommy;
 
 namespace Lazvard.Message.Cli;

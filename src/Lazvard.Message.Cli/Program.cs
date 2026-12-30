@@ -1,5 +1,4 @@
 ﻿using Lazvard.Message.Cli;
-using Microsoft.Extensions.Logging;
 using Spectre.Console;
 
 

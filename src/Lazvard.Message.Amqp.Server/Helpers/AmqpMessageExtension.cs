@@ -1,7 +1,5 @@
 ﻿using Lazvard.Message.Amqp.Server.Constants;
-using Microsoft.Azure.Amqp;
 using Microsoft.Azure.Amqp.Encoding;
-using Microsoft.Azure.Amqp.Framing;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 
@@ -13,6 +11,9 @@ namespace Lazvard.Message.Amqp.Server.Helpers;
 /// </summary>
 static class AmqpMessageExtension
 {
+    private const int lockTokenSize = 16;
+    // the queue adds the enqueued time, the state, the sequence number and the enqueue sequence number
+    private const int queueAnnotationCount = 4;
     private static readonly BufferListStream emptyStream = new([]);
     private static readonly Type streamMessageType = AmqpMessage.CreateReceivedMessage().GetType();
 
@@ -32,10 +33,25 @@ static class AmqpMessageExtension
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "GetBodySectionStream")]
     private static extern Stream? GetBodySectionStream(AmqpMessage message);
 
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "value")]
+    private static extern ref Dictionary<MapKey, object> GetEntries(AmqpMap map);
+
     public static long GetSequenceNumber(this AmqpMessage message)
     {
         return message.MessageAnnotations.Map.TryGetValue(AmqpMessageConstants.SequenceNumber, out object value)
             && value is long sequenceNumber ? sequenceNumber : 0;
+    }
+
+    /// <summary>
+    /// The delivery tag of a locked message is its lock token
+    /// </summary>
+    public static bool TryGetLockToken(this Delivery delivery, out Guid lockToken)
+    {
+        // it's false for a missing tag too
+        var hasLockToken = delivery.DeliveryTag.Count == lockTokenSize;
+        lockToken = hasLockToken ? new Guid(delivery.DeliveryTag.AsSpan()) : default;
+
+        return hasLockToken;
     }
 
     /// <summary>
@@ -51,7 +67,7 @@ static class AmqpMessageExtension
             new BufferListStream(body.Length == 0 ? [] : [new ArraySegment<byte>(body)]), false);
 
         var annotations = new MessageAnnotations();
-        CopyTo(message.MessageAnnotations?.Map, annotations.Map);
+        CopyTo(message.MessageAnnotations?.Map, annotations.Map, queueAnnotationCount);
 
         SetHeader(stored, Copy(message.Header));
         SetDeliveryAnnotations(stored, message.DeliveryAnnotations);
@@ -74,12 +90,12 @@ static class AmqpMessageExtension
         // the encoded body of the library has only the last section
         if (message.DataBody is ICollection<Data> { Count: > 1 } data)
         {
-            return data.SelectMany(x => AmqpMessage.Create(x).GetMergedPayload()).ToArray();
+            return Merge(data.SelectMany(x => AmqpMessage.Create(x).GetPayload()).ToArray());
         }
 
         if (message.SequenceBody is ICollection<AmqpSequence> { Count: > 1 } sequences)
         {
-            return sequences.SelectMany(x => AmqpMessage.Create([x]).GetMergedPayload()).ToArray();
+            return Merge(sequences.SelectMany(x => AmqpMessage.Create([x]).GetPayload()).ToArray());
         }
 
         using var bodyStream = GetBodySectionStream(message);
@@ -112,11 +128,11 @@ static class AmqpMessageExtension
     public static AmqpMessage CreateLockedCopy(this AmqpMessage stored, Guid lockToken, DateTime lockedUntil)
     {
         var deliveryAnnotations = new DeliveryAnnotations();
-        CopyTo(stored.DeliveryAnnotations?.Map, deliveryAnnotations.Map);
+        CopyTo(stored.DeliveryAnnotations?.Map, deliveryAnnotations.Map, 1);
         deliveryAnnotations.Map[AmqpMessageConstants.LockToken] = lockToken;
 
         var messageAnnotations = new MessageAnnotations();
-        CopyTo(stored.MessageAnnotations.Map, messageAnnotations.Map);
+        CopyTo(stored.MessageAnnotations.Map, messageAnnotations.Map, 1);
         messageAnnotations.Map[AmqpMessageConstants.LockedUntil] = lockedUntil;
 
         var copy = AmqpMessage.CreateAmqpStreamMessage(emptyStream, GetBodySectionStream(stored), false);
@@ -164,8 +180,10 @@ static class AmqpMessageExtension
         ReplyToGroupId = properties?.ReplyToGroupId,
     };
 
-    private static void CopyTo(AmqpMap? source, AmqpMap target)
+    /// <param name="additionalCount">The number of the items that will be added later, growing the map allocates</param>
+    private static void CopyTo(AmqpMap? source, AmqpMap target, int additionalCount = 0)
     {
+        GetEntries(target).EnsureCapacity((source?.Count ?? 0) + additionalCount);
         if (source is null) return;
 
         foreach (var item in source)
@@ -194,7 +212,7 @@ static class AmqpMessageExtension
         if (properties is null || properties.Count == 0) return;
 
         var applicationProperties = new ApplicationProperties();
-        CopyTo(stored.ApplicationProperties?.Map, applicationProperties.Map);
+        CopyTo(stored.ApplicationProperties?.Map, applicationProperties.Map, properties.Count);
         foreach (var item in properties)
         {
             // the keys can be symbol, but only string is valid for the application properties
@@ -222,10 +240,10 @@ static class AmqpMessageExtension
         _ => throw new ArgumentException($"unexpected data section type '{value?.GetType()}'")
     };
 
-    public static ArraySegment<byte> GetMergedPayload(this AmqpMessage message)
-    {
-        var segments = message.GetPayload();
+    public static ArraySegment<byte> GetMergedPayload(this AmqpMessage message) => Merge(message.GetPayload());
 
+    private static byte[] Merge(ArraySegment<byte>[] segments)
+    {
         var length = 0;
         foreach (var segment in segments) length += segment.Count;
 
@@ -237,7 +255,7 @@ static class AmqpMessageExtension
             offset += segment.Count;
         }
 
-        return new ArraySegment<byte>(payload);
+        return payload;
     }
 
     public static Result<T> ReadAsMap<T>(this AmqpMessage message, MapKey key)

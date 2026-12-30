@@ -1,6 +1,4 @@
-﻿using Microsoft.Azure.Amqp;
-
-namespace Lazvard.Message.Amqp.Server;
+﻿namespace Lazvard.Message.Amqp.Server;
 
 /// <summary>
 /// The state of a message in a queue. It's not thread-safe, the queue that owns it is responsible for the synchronization

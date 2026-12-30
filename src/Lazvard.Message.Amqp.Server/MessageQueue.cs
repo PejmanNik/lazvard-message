@@ -1,9 +1,5 @@
 ﻿using Lazvard.Message.Amqp.Server.Constants;
-using Lazvard.Message.Amqp.Server.Helpers;
-using Microsoft.Azure.Amqp;
 using Microsoft.Azure.Amqp.Encoding;
-using Microsoft.Azure.Amqp.Framing;
-using Microsoft.Extensions.Logging;
 using System.Diagnostics.CodeAnalysis;
 
 namespace Lazvard.Message.Amqp.Server;
@@ -69,7 +65,7 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
 {
     // guards the messages and their state, the only other locks that can be
     // acquired while holding it are the dead-letter queue's and lockedItems' ones
-    private readonly object syncLock = new();
+    private readonly Lock syncLock = new();
     private readonly Dictionary<long, BrokerMessage> items = [];
     // all of the messages in the order of the sequence number
     private BrokerMessage? firstItem;
@@ -79,6 +75,7 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
     // has at least one count for each available item
     private readonly SemaphoreSlim semaphore = new(0);
     private readonly ExpirationList lockedItems;
+    private readonly TimeProvider timeProvider;
     private readonly ILogger<MessageQueue> logger;
     private readonly IMessageQueue? deadletterQueue;
     private readonly string name;
@@ -87,16 +84,25 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
     private readonly TimeSpan timeToLive;
     private long sequenceNo = 0;
 
-    public MessageQueue(TopicSubscriptionConfig topicSubscriptionConfig, CancellationToken stopToken, IMessageQueue? deadletterQueue, ILoggerFactory loggerFactory)
+    /// <param name="timeProvider">The source of the current time and the timers, the default is the system clock</param>
+    public MessageQueue(
+        TopicSubscriptionConfig topicSubscriptionConfig,
+        CancellationToken stopToken,
+        IMessageQueue? deadletterQueue,
+        ILoggerFactory loggerFactory,
+        TimeProvider? timeProvider = null)
     {
         name = topicSubscriptionConfig.FullName;
         maxDeliveryCount = topicSubscriptionConfig.MaxDeliveryCount;
         lockDuration = topicSubscriptionConfig.LockDuration.ToTimeSpan();
         timeToLive = topicSubscriptionConfig.TimeToLive.ToTimeSpan();
         logger = loggerFactory.CreateLogger<MessageQueue>();
-        lockedItems = new ExpirationList(OnLockExpiration, stopToken);
+        this.timeProvider = timeProvider ?? TimeProvider.System;
+        lockedItems = new ExpirationList(OnLockExpiration, this.timeProvider, stopToken);
         this.deadletterQueue = deadletterQueue;
     }
+
+    private DateTime UtcNow => timeProvider.GetUtcNow().UtcDateTime;
 
     private void OnLockExpiration(BrokerMessage message)
     {
@@ -118,7 +124,7 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
     public long Enqueue(AmqpMessage message)
     {
         var storedMessage = message.CreateStoredMessage();
-        var now = DateTime.UtcNow;
+        var now = UtcNow;
         var messageTimeToLive = GetTimeToLive(storedMessage.Header);
 
         var annotations = storedMessage.MessageAnnotations.Map;
@@ -242,7 +248,7 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
 
     private AmqpMessage LockMessage(BrokerMessage item, string linkName)
     {
-        var lockedUntil = DateTime.UtcNow + lockDuration;
+        var lockedUntil = UtcNow + lockDuration;
         var lockToken = Guid.NewGuid();
 
         // create it first, so a failure doesn't leave a locked message behind
@@ -270,7 +276,7 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
                 if (!IsLocked(lockToken, linkName)) return Result.Fail();
             }
 
-            var lockedUntil = DateTime.UtcNow + lockDuration;
+            var lockedUntil = UtcNow + lockDuration;
             foreach (var lockToken in lockTokens)
             {
                 var item = lockedItems.TryRemove(lockToken, linkName);

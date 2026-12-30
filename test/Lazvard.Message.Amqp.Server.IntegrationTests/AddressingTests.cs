@@ -1,6 +1,4 @@
-﻿using Azure.Messaging.ServiceBus;
-
-namespace Lazvard.Message.Amqp.Server.IntegrationTests;
+﻿namespace Lazvard.Message.Amqp.Server.IntegrationTests;
 
 [Collection(ServerCollection.Collection)]
 public class AddressingTests : IClientFixture

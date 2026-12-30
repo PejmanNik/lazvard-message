@@ -1,5 +1,4 @@
 ﻿using Lazvard.Message.Amqp.Server.Constants;
-using Microsoft.Azure.Amqp.Framing;
 
 namespace Lazvard.Message.Amqp.Server.Helpers;
 

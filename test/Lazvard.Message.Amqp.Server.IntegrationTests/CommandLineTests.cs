@@ -1,5 +1,4 @@
-﻿using Azure.Messaging.ServiceBus;
-using Lazvard.Message.Cli;
+﻿using Lazvard.Message.Cli;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using System.Diagnostics;

@@ -1,8 +1,4 @@
 ﻿using Lazvard.Message.Amqp.Server.Constants;
-using Lazvard.Message.Amqp.Server.Helpers;
-using Microsoft.Azure.Amqp;
-using Microsoft.Azure.Amqp.Framing;
-using Microsoft.Extensions.Logging;
 
 namespace Lazvard.Message.Amqp.Server;
 
@@ -21,7 +17,7 @@ public enum DeliveryResult
 
 public sealed class Consumer
 {
-    private readonly object syncLock = new();
+    private readonly Lock syncLock = new();
     private readonly ILogger<Consumer> logger;
     private readonly SendingAmqpLink link;
     private readonly IMessageQueue messageQueue;
@@ -89,14 +85,13 @@ public sealed class Consumer
             return;
         }
 
-        if (delivery.DeliveryTag.Array is null || delivery.DeliveryTag.Array.Length != 16)
+        if (!delivery.TryGetLockToken(out var lockToken))
         {
             logger.LogWarning("invalid delivery tag received in disposition {DeliveryTag}", delivery.DeliveryTag);
             link.DisposeDelivery(delivery, true, AmqpConstants.AcceptedOutcome);
             return;
         }
 
-        var lockToken = new Guid(delivery.DeliveryTag.Array);
         Log.ProcessingDisposition(logger, lockToken, delivery.State.DescriptorName.Value);
 
         if (!TryDisposeMessage(lockToken, delivery.State))
@@ -162,7 +157,11 @@ public sealed class Consumer
 
     private void Send(AmqpMessage message)
     {
-        var lockToken = new Guid(message.DeliveryTag.Array!);
+        if (!message.TryGetLockToken(out var lockToken))
+        {
+            throw new InvalidOperationException($"The locked message {message.GetSequenceNumber()} doesn't have a lock token.");
+        }
+
         try
         {
             if (isReceiveAndDelete)

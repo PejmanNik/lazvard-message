@@ -151,7 +151,7 @@ public sealed class TestLoggerProvider : ILoggerProvider
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
-            DiagnosticMessage message = new DiagnosticMessage($"{DateTime.Now:ss.fff} {formatter(state, exception)} {exception}");
+            DiagnosticMessage message = new DiagnosticMessage($"{TimeProvider.System.GetLocalNow():ss.fff} {formatter(state, exception)} {exception}");
             testOutputHelper.OnMessage(message);
         }
     }

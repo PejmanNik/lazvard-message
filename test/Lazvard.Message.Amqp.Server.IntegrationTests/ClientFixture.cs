@@ -1,6 +1,4 @@
-﻿using Azure.Messaging.ServiceBus;
-
-namespace Lazvard.Message.Amqp.Server.IntegrationTests;
+﻿namespace Lazvard.Message.Amqp.Server.IntegrationTests;
 
 public sealed class ClientFixture : IAsyncDisposable
 {

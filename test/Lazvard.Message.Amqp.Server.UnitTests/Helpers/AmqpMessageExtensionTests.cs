@@ -1,8 +1,6 @@
 ﻿using Lazvard.Message.Amqp.Server.Constants;
 using Lazvard.Message.Amqp.Server.Helpers;
-using Microsoft.Azure.Amqp;
 using Microsoft.Azure.Amqp.Encoding;
-using Microsoft.Azure.Amqp.Framing;
 
 namespace Lazvard.Message.Amqp.Server.UnitTests.Helpers;
 
@@ -58,7 +56,7 @@ public class AmqpMessageExtensionTests
         var stored = source.CreateStoredMessage();
         var lockToken = Guid.NewGuid();
 
-        foreach (var copy in new[] { stored.CreateCopy(), stored.CreateLockedCopy(lockToken, DateTime.UtcNow) })
+        foreach (var copy in new[] { stored.CreateCopy(), stored.CreateLockedCopy(lockToken, DateTime.UnixEpoch) })
         {
             var result = Transfer(copy);
 
@@ -76,7 +74,7 @@ public class AmqpMessageExtensionTests
         Assert.Equal([1, 2, 3], ReadBody(readable));
         Assert.Equal("value", readable.ApplicationProperties.Map["key"]);
 
-        var locked = Transfer(stored.CreateLockedCopy(lockToken, DateTime.UtcNow));
+        var locked = Transfer(stored.CreateLockedCopy(lockToken, DateTime.UnixEpoch));
         Assert.Equal(lockToken, locked.DeliveryAnnotations.Map[AmqpMessageConstants.LockToken]);
         Assert.True(locked.MessageAnnotations.Map.TryGetValue(AmqpMessageConstants.LockedUntil, out DateTime _));
         Assert.False(stored.MessageAnnotations.Map.TryGetValue(AmqpMessageConstants.LockedUntil, out DateTime _));
@@ -104,6 +102,22 @@ public class AmqpMessageExtensionTests
         var result = Transfer(Transfer(source).CreateStoredMessage().CreateCopy());
 
         Assert.Equal([1, 2, 3], result.SequenceBody.SelectMany(x => x.List.Cast<int>()));
+    }
+
+    [Fact]
+    public void TryGetLockToken_OnlyLockedCopiesHaveIt()
+    {
+        var stored = AmqpMessage.Create(CreateData([1])).CreateStoredMessage();
+        var expected = Guid.NewGuid();
+
+        Assert.True(stored.CreateLockedCopy(expected, DateTime.UnixEpoch).TryGetLockToken(out var lockToken));
+        Assert.Equal(expected, lockToken);
+
+        var copy = stored.CreateCopy();
+        Assert.False(copy.TryGetLockToken(out _));
+
+        copy.DeliveryTag = new ArraySegment<byte>(new byte[4]);
+        Assert.False(copy.TryGetLockToken(out _));
     }
 
     [Fact]

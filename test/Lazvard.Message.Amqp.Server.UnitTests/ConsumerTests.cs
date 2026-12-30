@@ -1,8 +1,4 @@
-﻿using Microsoft.Azure.Amqp;
-using Microsoft.Azure.Amqp.Framing;
-using Microsoft.Extensions.Logging.Abstractions;
-
-namespace Lazvard.Message.Amqp.Server.UnitTests;
+﻿namespace Lazvard.Message.Amqp.Server.UnitTests;
 
 public class ConsumerTests
 {

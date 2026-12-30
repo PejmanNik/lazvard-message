@@ -5,7 +5,7 @@
 /// </summary>
 public sealed class AsyncAutoResetEvent
 {
-    private readonly object syncLock = new();
+    private readonly Lock syncLock = new();
     private readonly SemaphoreSlim semaphore = new(0, 1);
 
     public Task WaitAsync(CancellationToken stopToken)
