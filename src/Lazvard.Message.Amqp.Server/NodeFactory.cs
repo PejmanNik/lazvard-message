@@ -59,11 +59,31 @@ public class NodeFactory
 
     protected virtual INode CreateNode(TopicConfig config)
     {
-        var subscriptions = config.Subscriptions.SelectMany(CreateSubscriptions);
-        var subscriptionHandler = new SubscriptionHandler(subscriptions, loggerFactory);
+        var subscriptions = config.Subscriptions.SelectMany(CreateSubscriptions).ToList();
+        MessageQueue? topicQueue = null;
+
+        if (IsTopic(config))
+        {
+            // the clients schedule the messages of a topic in the topic itself, so it needs its own queue and management
+            var topicConfig = new TopicSubscriptionConfig("").SetTopicName(config.Name);
+            topicQueue = CreateTopicQueue(topicConfig, SubscriptionHandler.GetMessageSubscriptions(subscriptions));
+            subscriptions.Add(CreateManagementSubscription(topicConfig, topicQueue, new ConsumerFactory(loggerFactory)));
+        }
+
+        var subscriptionHandler = new SubscriptionHandler(subscriptions, loggerFactory, topicQueue);
 
         return new TopicNode(config, subscriptionHandler, loggerFactory);
     }
+
+    // a queue has only one subscription without a name, and a topic without any subscription rejects the messages
+    private static bool IsTopic(TopicConfig config) =>
+        config.Subscriptions.Any() && config.Subscriptions.All(x => x.Name != "");
+
+    private MessageQueue CreateTopicQueue(TopicSubscriptionConfig topicConfig, ISubscription[] messageSubscriptions) =>
+        new(topicConfig, stopToken, null, loggerFactory, timeProvider, message =>
+        {
+            foreach (var subscription in messageSubscriptions) subscription.Write(message);
+        });
 
     public virtual IEnumerable<INode> Create(BrokerConfig config)
     {

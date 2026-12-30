@@ -141,16 +141,16 @@ public sealed partial class MessageQueue
         session.Lock = sessionLock;
         sessionLocks[linkName] = sessionLock;
         sessionLock.Timer = timeProvider.CreateTimer(
-            _ => OnSessionLockTimer(sessionLock), null, GetTimerDelay(sessionLock), Timeout.InfiniteTimeSpan);
+            _ => OnSessionLockTimer(sessionLock), null, GetTimerDelay(sessionLock.LockedUntil), Timeout.InfiniteTimeSpan);
 
         Log.SessionLocked(logger, session.Id, sessionLock.LockedUntil, linkName, name);
 
         return sessionLock;
     }
 
-    private TimeSpan GetTimerDelay(SessionLock sessionLock)
+    private TimeSpan GetTimerDelay(DateTime dueTime)
     {
-        var delay = Math.Ceiling((sessionLock.LockedUntil - UtcNow).TotalMilliseconds);
+        var delay = Math.Ceiling((dueTime - UtcNow).TotalMilliseconds);
         return TimeSpan.FromMilliseconds(Math.Clamp(delay, 1, maxTimerDelay.TotalMilliseconds));
     }
 
@@ -165,7 +165,7 @@ public sealed partial class MessageQueue
                 // it's renewed in the meantime
                 if (sessionLock.LockedUntil > UtcNow)
                 {
-                    sessionLock.Timer?.Change(GetTimerDelay(sessionLock), Timeout.InfiniteTimeSpan);
+                    sessionLock.Timer?.Change(GetTimerDelay(sessionLock.LockedUntil), Timeout.InfiniteTimeSpan);
                     return;
                 }
 
@@ -361,7 +361,7 @@ public sealed partial class MessageQueue
 
             for (var item = stateUpdatedAfter is null ? firstItem : null; item is not null; item = item.Next)
             {
-                if (!item.IsDeferred) sessionIds.Add(item.Session!.Id);
+                if (!item.IsDeferred && !item.IsScheduled) sessionIds.Add(item.Session!.Id);
             }
 
             // the clients read them page by page

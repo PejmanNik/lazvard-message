@@ -14,9 +14,11 @@ internal sealed class ServerFixture : IDisposable
     public static readonly int Port =
         int.TryParse(Environment.GetEnvironmentVariable("LAZVARD_TEST_PORT"), out var port) ? port : 5671;
 
-    public static CliConfig CliConfig = new()
+    public static readonly CliConfig CliConfig = CreateConfig(Port);
+
+    public static CliConfig CreateConfig(int port) => new()
     {
-        Port = Port,
+        Port = port,
         MaxMessageSize = 64 * 1024 * 1024,
         Topics =
             [
@@ -43,6 +45,11 @@ internal sealed class ServerFixture : IDisposable
                     new TopicSubscriptionConfig("Sessions") { RequiresSession = true },
                     new TopicSubscriptionConfig("Plain")
                 }),
+                new TopicConfig("ScheduledTopic", new []
+                {
+                    new TopicSubscriptionConfig("Subscription1"),
+                    new TopicSubscriptionConfig("Subscription2")
+                }),
                 .. SessionQueues.All.Select(x => new TopicConfig(x, new []
                 {
                     new TopicSubscriptionConfig("")
@@ -62,7 +69,11 @@ internal sealed class ServerFixture : IDisposable
             ],
     };
 
-    public ServerFixture(IMessageSink testOutputHelper)
+    public ServerFixture(IMessageSink testOutputHelper) : this(testOutputHelper, CliConfig, TimeProvider.System)
+    {
+    }
+
+    internal ServerFixture(IMessageSink testOutputHelper, CliConfig config, TimeProvider timeProvider)
     {
         source = new CancellationTokenSource();
 
@@ -72,9 +83,9 @@ internal sealed class ServerFixture : IDisposable
             builder.AddProvider(new TestLoggerProvider(testOutputHelper));
         });
 
-        NodeFactory nodeFactory = new NodeFactory(loggerFactory, source.Token);
+        NodeFactory nodeFactory = new NodeFactory(loggerFactory, source.Token, timeProvider);
         Cli.Server server = new Lazvard.Message.Cli.Server(nodeFactory, loggerFactory);
-        broker = server.Start(CliConfig, null);
+        broker = server.Start(config, null);
     }
 
     public void Dispose()
@@ -111,12 +122,17 @@ internal static class IsolatedQueues
     public const string Prefetch = nameof(Prefetch);
     public const string LargeBody = nameof(LargeBody);
     public const string Protocol = nameof(Protocol);
+    public const string Schedule = nameof(Schedule);
+    public const string ScheduleSend = nameof(ScheduleSend);
+    public const string ScheduleCancel = nameof(ScheduleCancel);
+    public const string SchedulePast = nameof(SchedulePast);
 
     public static readonly string[] All =
     [
         Peek, PeekFrom, Renew, Defer, PartialDefer, DeadLetter, DeadLetterPeek, DeadLetterReason, DeadLetterDeferred,
         MaxDelivery, ReplyTo, Batch, MixedCase, Nested, Credit, ReceiveAndDelete, SharedIdentifier,
-        ModifiedProperties, TimeToLive, Prefetch, LargeBody, Protocol
+        ModifiedProperties, TimeToLive, Prefetch, LargeBody, Protocol,
+        Schedule, ScheduleSend, ScheduleCancel, SchedulePast
     ];
 }
 
@@ -143,13 +159,14 @@ internal static class SessionQueues
     public const string Processor = "SessionProcessor";
     public const string Prefetch = "SessionPrefetch";
     public const string Described = "SessionDescribed";
+    public const string Schedule = "SessionSchedule";
     public const string SameLinkName = "SessionSameLinkName";
     public const string SameLinkNameHeld = "SessionSameLinkNameHeld";
 
     public static readonly string[] All =
     [
         Order, Next, Wait, Cancel, Timeout, Locked, Close, Expiration, State, Defer, Peek, DeadLetter,
-        ReceiveAndDelete, Invalid, List, Processor, Prefetch, Described,
+        ReceiveAndDelete, Invalid, List, Processor, Prefetch, Described, Schedule,
         SameLinkName, SameLinkNameHeld
     ];
 }

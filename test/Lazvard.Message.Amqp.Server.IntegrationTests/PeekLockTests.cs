@@ -1,13 +1,17 @@
-﻿namespace Lazvard.Message.Amqp.Server.IntegrationTests
+﻿using Microsoft.Extensions.Time.Testing;
+
+namespace Lazvard.Message.Amqp.Server.IntegrationTests
 {
-    [Collection(ServerCollection.Collection)]
-    public class ReceiveAndDeleteTests : IClientFixture
+    [Collection(ManualTimeCollection.Collection)]
+    public class ReceiveAndDeleteTests
     {
         private readonly ServiceBusClient client;
+        private readonly FakeTimeProvider time;
 
-        public ReceiveAndDeleteTests(ClientFixture clientFixture)
+        public ReceiveAndDeleteTests(ManualTimeFixture fixture)
         {
-            this.client = clientFixture.Client;
+            client = fixture.Client;
+            time = fixture.Time;
         }
 
         [Fact]
@@ -25,7 +29,7 @@
             Assert.Single(messages1);
             Assert.Equal(messageBody, messages1[0].Body.ToString());
 
-            await Task.Delay(1500);
+            time.Advance(TimeSpan.FromMilliseconds(1500));
 
             await using var receiver2 = client.CreateReceiver("Topic1", "Subscription1", new ServiceBusReceiverOptions
             {
@@ -55,14 +59,16 @@
     }
 
 
-    [Collection(ServerCollection.Collection)]
-    public class PeekLockTests : IClientFixture
+    [Collection(ManualTimeCollection.Collection)]
+    public class PeekLockTests
     {
         private readonly ServiceBusClient client;
+        private readonly FakeTimeProvider time;
 
-        public PeekLockTests(ClientFixture clientFixture)
+        public PeekLockTests(ManualTimeFixture fixture)
         {
-            this.client = clientFixture.Client;
+            client = fixture.Client;
+            time = fixture.Time;
         }
 
         [Fact]
@@ -83,7 +89,8 @@
             var messages2 = await receiver2.ReceiveMessagesAsync(1, TimeSpan.FromMilliseconds(300));
             Assert.Empty(messages2);
 
-            // wait for the message lock to be released
+            // the message lock is released
+            time.Advance(TimeSpan.FromSeconds(1));
             var messages3 = await receiver2.ReceiveMessagesAsync(1);
             await receiver2.CompleteMessageAsync(messages3[0]);
 
@@ -103,7 +110,7 @@
             Assert.Single(messages1);
             Assert.Equal(messageBody, messages1[0].Body.ToString());
 
-            await Task.Delay(1500);
+            time.Advance(TimeSpan.FromMilliseconds(1500));
 
             await Assert.ThrowsAnyAsync<ServiceBusException>(() => receiver1.CompleteMessageAsync(messages1[0]));
 
@@ -124,7 +131,7 @@
             Assert.Single(messages1);
             Assert.Equal(messageBody, messages1[0].Body.ToString());
 
-            await Task.Delay(1500);
+            time.Advance(TimeSpan.FromMilliseconds(1500));
 
             await Assert.ThrowsAnyAsync<ServiceBusException>(() => receiver.RenewMessageLockAsync(messages1[0]));
 
@@ -150,10 +157,13 @@
             var messages2 = await receiver2.ReceiveMessagesAsync(1, TimeSpan.FromMilliseconds(400));
             Assert.Empty(messages2);
 
+            // longer than the lock duration in total
+            time.Advance(TimeSpan.FromMilliseconds(600));
             await receiver1.RenewMessageLockAsync(messages1[0]);
+            time.Advance(TimeSpan.FromMilliseconds(600));
 
             var messages3 = await receiver2.ReceiveMessagesAsync(1, TimeSpan.FromMilliseconds(400));
-            Assert.Empty(messages2);
+            Assert.Empty(messages3);
 
             await receiver1.CompleteMessageAsync(messages1[0]);
         }

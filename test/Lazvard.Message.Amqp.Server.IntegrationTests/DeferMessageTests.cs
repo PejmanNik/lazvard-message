@@ -1,13 +1,17 @@
-﻿namespace Lazvard.Message.Amqp.Server.IntegrationTests;
+﻿using Microsoft.Extensions.Time.Testing;
 
-[Collection(ServerCollection.Collection)]
-public class DeferMessageTests : IClientFixture
+namespace Lazvard.Message.Amqp.Server.IntegrationTests;
+
+[Collection(ManualTimeCollection.Collection)]
+public class DeferMessageTests
 {
     private readonly ServiceBusClient client;
+    private readonly FakeTimeProvider time;
 
-    public DeferMessageTests(ClientFixture clientFixture)
+    public DeferMessageTests(ManualTimeFixture fixture)
     {
-        this.client = clientFixture.Client;
+        client = fixture.Client;
+        time = fixture.Time;
     }
 
     private async Task<long> DeferMessageAsync(ServiceBusReceiver receiver1)
@@ -121,9 +125,10 @@ public class DeferMessageTests : IClientFixture
 
         var deferredMessage = await receiver1.ReceiveDeferredMessageAsync(messageSequenceNumber);
 
-        await Task.Delay(400);
+        // longer than the lock duration in total
+        time.Advance(TimeSpan.FromMilliseconds(600));
         await receiver1.RenewMessageLockAsync(deferredMessage);
-        await Task.Delay(200);
+        time.Advance(TimeSpan.FromMilliseconds(600));
 
         // still has the lock    
         await receiver1.CompleteMessageAsync(deferredMessage);

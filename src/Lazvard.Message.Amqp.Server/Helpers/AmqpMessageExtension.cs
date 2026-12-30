@@ -42,6 +42,12 @@ static class AmqpMessageExtension
             && value is long sequenceNumber ? sequenceNumber : 0;
     }
 
+    public static DateTime? GetScheduledEnqueueTime(this AmqpMessage message)
+    {
+        return message.MessageAnnotations?.Map.TryGetValue(AmqpMessageConstants.ScheduledEnqueueTime, out object value) == true
+            && value is DateTime time ? time : null;
+    }
+
     /// <summary>
     /// The delivery tag of a locked message is its lock token
     /// </summary>
@@ -228,9 +234,16 @@ static class AmqpMessageExtension
     public static AmqpMessage[] Unbatch(this AmqpMessage message)
     {
         return message.DataBody
-            .Select(data => AmqpMessage.CreateAmqpStreamMessage(
-                new BufferListStream([ToSegment(data.Value)]), false))
+            .Select(data => Decode(data.Value))
             .ToArray();
+    }
+
+    /// <summary>
+    /// Read an AMQP message that is encoded in a binary value of another message
+    /// </summary>
+    public static AmqpMessage Decode(object value)
+    {
+        return AmqpMessage.CreateAmqpStreamMessage(new BufferListStream([ToSegment(value)]), false);
     }
 
     private static ArraySegment<byte> ToSegment(object value) => value switch

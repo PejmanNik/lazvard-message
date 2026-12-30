@@ -17,6 +17,8 @@ public sealed class BrokerMessage
     internal BrokerMessage? Previous { get; set; }
     internal BrokerMessage? Next { get; set; }
     internal bool IsAvailable { get; set; }
+    // a scheduled message is replaced with a new one when it's due
+    internal bool IsScheduled { get; init; }
     // only the queues that require session set it
     internal MessageSession? Session { get; set; }
 

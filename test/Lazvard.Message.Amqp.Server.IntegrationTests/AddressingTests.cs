@@ -1,14 +1,18 @@
-﻿namespace Lazvard.Message.Amqp.Server.IntegrationTests;
+﻿using Microsoft.Extensions.Time.Testing;
 
-[Collection(ServerCollection.Collection)]
-public class AddressingTests : IClientFixture
+namespace Lazvard.Message.Amqp.Server.IntegrationTests;
+
+[Collection(ManualTimeCollection.Collection)]
+public class AddressingTests
 {
     private static readonly TimeSpan waitTime = TimeSpan.FromSeconds(2);
     private readonly ServiceBusClient client;
+    private readonly FakeTimeProvider time;
 
-    public AddressingTests(ClientFixture clientFixture)
+    public AddressingTests(ManualTimeFixture fixture)
     {
-        client = clientFixture.Client;
+        client = fixture.Client;
+        time = fixture.Time;
     }
 
     private async Task SendAsync(string queue, params ServiceBusMessage[] messages)
@@ -39,9 +43,12 @@ public class AddressingTests : IClientFixture
         await using var receiver = client.CreateReceiver(IsolatedQueues.Renew);
         var message = await receiver.ReceiveMessageAsync(waitTime);
         var lockedUntil = message.LockedUntil;
+
+        var elapsed = TimeSpan.FromSeconds(30);
+        time.Advance(elapsed);
         await receiver.RenewMessageLockAsync(message);
 
-        Assert.True(message.LockedUntil > lockedUntil);
+        Assert.Equal(lockedUntil + elapsed, message.LockedUntil);
         await receiver.CompleteMessageAsync(message);
     }
 

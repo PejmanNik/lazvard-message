@@ -1,5 +1,6 @@
 ﻿using Lazvard.Message.Amqp.Server.Constants;
 using Microsoft.Azure.Amqp.Encoding;
+using System.Collections;
 using System.Diagnostics.CodeAnalysis;
 
 namespace Lazvard.Message.Amqp.Server;
@@ -9,6 +10,8 @@ public sealed class ManagementSubscription : SubscriptionBase
     private readonly IMessageQueue subjectMessageQueue;
     // null when the subject doesn't require sessions
     private readonly ISessionMessageQueue? sessionQueue;
+    // the messages can't be sent to a subscription or a dead-letter queue
+    private readonly bool canSchedule;
 
     public ManagementSubscription(
         IMessageQueue subjectMessageQueue,
@@ -21,6 +24,7 @@ public sealed class ManagementSubscription : SubscriptionBase
     {
         this.subjectMessageQueue = subjectMessageQueue;
         sessionQueue = subjectMessageQueue is ISessionMessageQueue { RequiresSession: true } queue ? queue : null;
+        canSchedule = config.Name == $"/{SubscriptionConstants.Management}";
     }
 
     // the replies are sent to the link with this address
@@ -50,10 +54,7 @@ public sealed class ManagementSubscription : SubscriptionBase
         catch (Exception ex)
         {
             logger.LogError(ex, "error in processing the management message {MessageSeqNo}", message.GetSequenceNumber());
-            DeliverMessage(ResponseMessageBuilder.Failed(AmqpResponseStatusCode.InternalServerError)
-                .WithError(AmqpErrorCode.InternalError, ex.Message)
-                .ReplyTo(message)
-                .Build());
+            DeliverErrorResponse(message, AmqpResponseStatusCode.InternalServerError, AmqpErrorCode.InternalError, ex.Message);
         }
     }
 
@@ -86,6 +87,12 @@ public sealed class ManagementSubscription : SubscriptionBase
                 break;
             case ManagementConstants.Operations.GetMessageSessionsOperation:
                 GetMessageSessions(message);
+                break;
+            case ManagementConstants.Operations.ScheduleMessageOperation:
+                ScheduleMessages(message);
+                break;
+            case ManagementConstants.Operations.CancelScheduledMessageOperation:
+                CancelScheduledMessages(message);
                 break;
             default:
                 DeliverArgumentErrorResponse(message, $"The operation `{operation}` is invalid.");
@@ -193,10 +200,7 @@ public sealed class ManagementSubscription : SubscriptionBase
 
         if (!messages.IsSuccess)
         {
-            DeliverMessage(ResponseMessageBuilder.Failed(AmqpResponseStatusCode.BadRequest)
-                .WithError(ManagementConstants.Errors.MessageNotFoundError, "can not find messages or messages are not deferred")
-                .ReplyTo(message)
-                .Build());
+            DeliverErrorResponse(message, AmqpResponseStatusCode.BadRequest, ManagementConstants.Errors.MessageNotFoundError, "can not find messages or messages are not deferred");
             return;
         }
 
@@ -227,29 +231,34 @@ public sealed class ManagementSubscription : SubscriptionBase
             .Build());
     }
 
-    private void DeliverArgumentErrorResponse(AmqpMessage message, string statusDescription)
+    private void DeliverErrorResponse(
+        AmqpMessage message, AmqpResponseStatusCode statusCode, AmqpSymbol errorCondition, string statusDescription)
     {
-        DeliverMessage(ResponseMessageBuilder.Failed(AmqpResponseStatusCode.BadRequest)
-            .WithError(ManagementConstants.Errors.ArgumentError, statusDescription)
+        DeliverMessage(ResponseMessageBuilder.Failed(statusCode)
+            .WithError(errorCondition, statusDescription)
             .ReplyTo(message)
             .Build());
+    }
+
+    private void DeliverArgumentErrorResponse(AmqpMessage message, string statusDescription)
+    {
+        DeliverErrorResponse(message, AmqpResponseStatusCode.BadRequest, ManagementConstants.Errors.ArgumentError, statusDescription);
+    }
+
+    private void DeliverNotAllowedResponse(AmqpMessage message, string statusDescription)
+    {
+        DeliverErrorResponse(message, AmqpResponseStatusCode.BadRequest, AmqpErrorCode.NotAllowed, statusDescription);
     }
 
     private void DeliverLockLostResponse(AmqpMessage message)
     {
         if (sessionQueue is not null)
         {
-            DeliverMessage(ResponseMessageBuilder.Failed(AmqpResponseStatusCode.Gone)
-                .WithError(ManagementConstants.Errors.SessionLockLostError, "The session lock has expired on the session, or the session is locked by a different receiver instance. Accept the session again.")
-                .ReplyTo(message)
-                .Build());
+            DeliverErrorResponse(message, AmqpResponseStatusCode.Gone, ManagementConstants.Errors.SessionLockLostError, "The session lock has expired on the session, or the session is locked by a different receiver instance. Accept the session again.");
             return;
         }
 
-        DeliverMessage(ResponseMessageBuilder.Failed(AmqpResponseStatusCode.Gone)
-            .WithError(ManagementConstants.Errors.MessageLockLostError, "The lock supplied is invalid. Either the lock expired, or the message has already been removed from the queue, or was received by a different receiver instance.")
-            .ReplyTo(message)
-            .Build());
+        DeliverErrorResponse(message, AmqpResponseStatusCode.Gone, ManagementConstants.Errors.MessageLockLostError, "The lock supplied is invalid. Either the lock expired, or the message has already been removed from the queue, or was received by a different receiver instance.");
     }
 
     private void RenewLock(AmqpMessage message)
@@ -316,10 +325,7 @@ public sealed class ManagementSubscription : SubscriptionBase
             return true;
         }
 
-        DeliverMessage(ResponseMessageBuilder.Failed(AmqpResponseStatusCode.BadRequest)
-            .WithError(AmqpErrorCode.NotAllowed, "The operation is only supported by the entities that require sessions.")
-            .ReplyTo(message)
-            .Build());
+        DeliverNotAllowedResponse(message, "The operation is only supported by the entities that require sessions.");
         return false;
     }
 
@@ -410,6 +416,76 @@ public sealed class ManagementSubscription : SubscriptionBase
             : ResponseMessageBuilder.Success().WithProperty(ManagementConstants.Properties.SessionIds, sessionIds);
 
         DeliverMessage(response.ReplyTo(message).Build());
+    }
+
+    private void ScheduleMessages(AmqpMessage message)
+    {
+        if (!canSchedule)
+        {
+            DeliverNotAllowedResponse(message, "The messages can only be scheduled in a queue or a topic.");
+            return;
+        }
+
+        var entries = message.ReadAsMap<IEnumerable>(ManagementConstants.Properties.Messages).Value;
+        if (entries is null || !TryReadMessages(entries, out var messages))
+        {
+            DeliverArgumentErrorResponse(message, "required parameters are missing");
+            return;
+        }
+
+        if (sessionQueue is not null && messages.Any(x => x.Properties?.GroupId is null))
+        {
+            DeliverNotAllowedResponse(message, SessionConstants.SessionIdRequiredError);
+            return;
+        }
+
+        var sequenceNumbers = messages.Select(subjectMessageQueue.Enqueue).ToArray();
+
+        DeliverMessage(ResponseMessageBuilder.Success()
+            .WithProperty(ManagementConstants.Properties.SequenceNumbers, sequenceNumbers)
+            .ReplyTo(message)
+            .Build());
+    }
+
+    /// <summary>
+    /// Each entry is a map with an encoded message
+    /// </summary>
+    private static bool TryReadMessages(IEnumerable entries, out List<AmqpMessage> messages)
+    {
+        messages = [];
+        foreach (var entry in entries)
+        {
+            if (entry is not AmqpMap map
+                || !map.TryGetValue(ManagementConstants.Properties.Message, out ArraySegment<byte> payload)
+                || payload.Count == 0)
+            {
+                return false;
+            }
+
+            messages.Add(AmqpMessageExtension.Decode(payload));
+        }
+
+        return messages.Count > 0;
+    }
+
+    private void CancelScheduledMessages(AmqpMessage message)
+    {
+        var sequenceNumbers = message.ReadAsMap<long[]>(ManagementConstants.Properties.SequenceNumbers).Value;
+        if (sequenceNumbers is null || sequenceNumbers.Length == 0)
+        {
+            DeliverArgumentErrorResponse(message, "required parameters are missing");
+            return;
+        }
+
+        if (!subjectMessageQueue.TryCancelScheduled(sequenceNumbers))
+        {
+            DeliverErrorResponse(message, AmqpResponseStatusCode.NotFound, ManagementConstants.Errors.MessageNotFoundError, "can not find messages or messages are not scheduled");
+            return;
+        }
+
+        DeliverMessage(ResponseMessageBuilder.Success()
+            .ReplyTo(message)
+            .Build());
     }
 
     private void DeliverMessage(AmqpMessage message)

@@ -1,14 +1,18 @@
-﻿namespace Lazvard.Message.Amqp.Server.IntegrationTests
+﻿using Microsoft.Extensions.Time.Testing;
+
+namespace Lazvard.Message.Amqp.Server.IntegrationTests
 {
-    [Collection(ServerCollection.Collection)]
-    public class DeadLetterTests : IClientFixture
+    [Collection(ManualTimeCollection.Collection)]
+    public class DeadLetterTests
     {
         private readonly ServiceBusClient client;
+        private readonly FakeTimeProvider time;
         private readonly int maxDeliveryCount;
 
-        public DeadLetterTests(ClientFixture clientFixture)
+        public DeadLetterTests(ManualTimeFixture fixture)
         {
-            client = clientFixture.Client;
+            client = fixture.Client;
+            time = fixture.Time;
             maxDeliveryCount = ServerFixture.CliConfig.Topics
                .Where(x => x.Name == "Topic1")
                .Single()
@@ -53,7 +57,7 @@
             {
                 var messages1 = await receiver1.ReceiveMessagesAsync(1);
                 Assert.Single(messages1);
-                await Task.Delay(1000);
+                time.Advance(TimeSpan.FromSeconds(1));
             }
 
             await using var receiver2 = client.CreateReceiver("Topic1", "Subscription1", new()

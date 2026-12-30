@@ -8,20 +8,23 @@ public class SubscriptionHandler
     readonly ConcurrentDictionary<string, ISubscription> subscriptions;
 
     private readonly ILogger logger;
+    private readonly IMessageQueue? topicQueue;
 
+    /// <param name="topicQueue">
+    /// Keeps the scheduled messages of a topic and forwards them to the subscriptions, a queue doesn't need it
+    /// </param>
     public SubscriptionHandler(
         IEnumerable<ISubscription> subscriptions,
-        ILoggerFactory loggerFactory)
+        ILoggerFactory loggerFactory,
+        IMessageQueue? topicQueue = null)
     {
+        this.topicQueue = topicQueue;
         this.subscriptions = new(
             subscriptions
                 .Select(s => KeyValuePair.Create(s.Name.ToLowerInvariant(), s))
         );
 
-        MessageSubscriptions = this.subscriptions.Values
-            .Where(x => !x.Name.EndsWith(SubscriptionConstants.Management))
-            .Where(x => !x.Name.EndsWith(SubscriptionConstants.DeadletterQueue))
-            .ToArray();
+        MessageSubscriptions = GetMessageSubscriptions(this.subscriptions.Values);
 
         logger = loggerFactory.CreateLogger<SubscriptionHandler>();
     }
@@ -31,10 +34,32 @@ public class SubscriptionHandler
     /// </summary>
     public ISubscription[] MessageSubscriptions { get; }
 
+    internal static ISubscription[] GetMessageSubscriptions(IEnumerable<ISubscription> subscriptions) => subscriptions
+        .Where(x => !x.Name.EndsWith(SubscriptionConstants.Management))
+        .Where(x => !x.Name.EndsWith(SubscriptionConstants.DeadletterQueue))
+        .ToArray();
+
     /// <summary>
     /// A queue rejects the messages without a session id, but a topic accepts them for its other subscriptions
     /// </summary>
     public bool IsSessionQueue => MessageSubscriptions is [SessionSubscription { Name: "" }];
+
+    /// <summary>
+    /// Send the message to the subscriptions, a scheduled message stays in the topic until it's due
+    /// </summary>
+    public void Write(AmqpMessage message)
+    {
+        if (topicQueue is not null)
+        {
+            topicQueue.Enqueue(message);
+            return;
+        }
+
+        foreach (var subscription in MessageSubscriptions)
+        {
+            subscription.Write(message);
+        }
+    }
 
     public ISubscription? GetSubscription(Address address) =>
         subscriptions.GetValueOrDefault(AddressParser.Parse(address).Subscription.ToLowerInvariant());

@@ -1,4 +1,6 @@
-﻿namespace Lazvard.Message.Amqp.Server;
+﻿using Lazvard.Message.Amqp.Server.Constants;
+
+namespace Lazvard.Message.Amqp.Server;
 
 public sealed class Publisher
 {
@@ -73,26 +75,16 @@ public sealed class Publisher
 
         if (subscriptionHandler.IsSessionQueue && messages.Any(x => x.Properties?.GroupId is null))
         {
-            link.RejectMessage(message, new AmqpException(AmqpErrorCode.NotAllowed,
-                "The SessionId was not set on a message, and it cannot be sent to the entity. " +
-                "Entities that have session support enabled can only receive messages that have the SessionId set to a valid value."));
+            link.RejectMessage(message, new AmqpException(AmqpErrorCode.NotAllowed, SessionConstants.SessionIdRequiredError));
 
             return;
         }
 
         foreach (var item in messages)
         {
-            Write(item);
+            subscriptionHandler.Write(item);
         }
 
         link.AcceptMessage(message, true);
-    }
-
-    private void Write(AmqpMessage message)
-    {
-        foreach (var subscription in subscriptionHandler.MessageSubscriptions)
-        {
-            subscription.Write(message);
-        }
     }
 }
