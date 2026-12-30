@@ -6,6 +6,7 @@
   </Configurations>
   <Folder Name="/.github/" />
   <Folder Name="/.github/workflows/">
+    <File Path=".github/workflows/pr.yml" />
     <File Path=".github/workflows/release.yml" />
   </Folder>
   <Folder Name="/Solution Items/" />

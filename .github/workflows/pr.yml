@@ -1,0 +1,51 @@
+name: PR
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# only the last push of a PR matters
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    name: Build and test
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.x"
+      - name: build
+        run: dotnet build Lazvard.Message.slnx -c Release -warnaserror
+      - name: run tests
+        run: dotnet test Lazvard.Message.slnx -c Release --no-build
+
+  container:
+    runs-on: ubuntu-latest
+    name: Build and start the container
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: build image
+        run: docker build -f Containerfile -t lazvard-message:pr .
+      - name: check that it starts and stops
+        run: |
+          docker run -d --name lazvard lazvard-message:pr
+          for i in $(seq 30); do
+            if docker logs lazvard 2>&1 | grep "successfully listening"; then
+              docker stop lazvard
+              test "$(docker inspect -f '{{.State.ExitCode}}' lazvard)" = 0
+              exit
+            fi
+            sleep 1
+          done
+          echo "::error::the container didn't start"
+          docker logs lazvard
+          exit 1
