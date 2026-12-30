@@ -37,4 +37,10 @@ internal static partial class Log
 
     [LoggerMessage(LogLevel.Trace, "delivering message {MessageSeqNo} to {Link} was {Result}")]
     public static partial void MessageDelivered(ILogger logger, long messageSeqNo, string link, DeliveryResult result);
+
+    [LoggerMessage(LogLevel.Trace, "lock session {SessionId} until {LockedUntil} for link {Link} in subscription {Subscription}")]
+    public static partial void SessionLocked(ILogger logger, string sessionId, DateTime lockedUntil, string link, string subscription);
+
+    [LoggerMessage(LogLevel.Trace, "the lock of session {SessionId} for link {Link} in subscription {Subscription} expired")]
+    public static partial void SessionLockExpired(ILogger logger, string sessionId, string link, string subscription);
 }

@@ -12,6 +12,17 @@ public sealed class Subscription : SubscriptionBase
     {
     }
 
+    public override Task OnAttachSendingLinkAsync(SendingAmqpLink link)
+    {
+        if (SessionFilter.TryRead(link, out _))
+        {
+            throw new AmqpException(AmqpErrorCode.NotAllowed,
+                $"A sessionful message receiver cannot be created on an entity that does not require sessions. Entity: '{name}'");
+        }
+
+        return base.OnAttachSendingLinkAsync(link);
+    }
+
     // the clients are free to use the same name or identifier for more than one receiver
     protected override string GetConsumerId(SendingAmqpLink link) => Guid.NewGuid().ToString();
 

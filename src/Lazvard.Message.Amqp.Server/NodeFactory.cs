@@ -20,16 +20,22 @@ public class NodeFactory
     {
         var consumerFactory = new ConsumerFactory(loggerFactory);
 
+        // the dead-letter queue doesn't support sessions
         var deadletterConfig = new TopicSubscriptionConfig($"{config.Name}/{SubscriptionConstants.DeadletterQueue}")
-            .SetTopicName(config.TopicName);
-        var deadletterMessageQueue = new MessageQueue(config, stopToken, null, loggerFactory, timeProvider);
+        {
+            LockDuration = config.LockDuration,
+            MaxDeliveryCount = config.MaxDeliveryCount,
+            TimeToLive = config.TimeToLive,
+        }.SetTopicName(config.TopicName);
+        var deadletterMessageQueue = new MessageQueue(deadletterConfig, stopToken, null, loggerFactory, timeProvider);
         var deadletterQueue = new Subscription(deadletterConfig, deadletterMessageQueue, consumerFactory, loggerFactory, stopToken);
         yield return deadletterQueue;
         yield return CreateManagementSubscription(deadletterConfig, deadletterMessageQueue, consumerFactory);
 
         var messageQueue = new MessageQueue(config, stopToken, deadletterMessageQueue, loggerFactory, timeProvider);
-        var subscription = new Subscription(config, messageQueue, consumerFactory, loggerFactory, stopToken);
-        yield return subscription;
+        yield return config.RequiresSession
+            ? new SessionSubscription(config, messageQueue, consumerFactory, loggerFactory)
+            : new Subscription(config, messageQueue, consumerFactory, loggerFactory, stopToken);
 
         yield return CreateManagementSubscription(config, messageQueue, consumerFactory);
     }

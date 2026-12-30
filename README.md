@@ -46,6 +46,25 @@ LogLevel = "Trace" # Trace, Debug, Information, Warning, Error, Critical or None
 It's important to note that Lazvard is stateless, meaning that once you close it, all messages and information will be lost.
 
 
+## Message Sessions
+
+To enable the sessions for a queue or a subscription, set `RequiresSession` in the configuration file:
+
+```toml
+[[Queues]]
+Name = "orders"
+RequiresSession = true
+
+[[Topics]]
+Name = "events"
+
+[[Topics.Subscriptions]]
+Name = "by-customer"
+RequiresSession = true
+```
+
+As in Azure Service Bus, only the session receivers and processors can receive from these entities, and every message needs a `SessionId`. A queue rejects a message without it, and a subscription moves it to its dead-letter queue. The non-exclusive sessions are not supported.
+
 ## Different behavior
 
 In addition to the standard AMQP protocol, the simulator's behavior largely relies on reverse engineering the Azure Service Bus client library and test suite. As a result, it is possible to encounter varying behaviors between the simulator and the actual Service Bus. If you come across any inconsistency, please create an issue with a failed test case or at least provide a sample code illustrating the misbehavior.
@@ -54,7 +73,6 @@ In addition to the standard AMQP protocol, the simulator's behavior largely reli
 
 While the primary goal of this project is to simulate all Azure Service Bus behaviors and features, there are currently some features that are not included:
 
-- Message Sessions (In progress ⛏️)
 - Scheduled messages
 - Transactions
 - Duplicate detection

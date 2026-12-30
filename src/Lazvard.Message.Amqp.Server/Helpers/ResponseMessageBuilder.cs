@@ -46,7 +46,7 @@ public class ResponseMessageBuilder
         return this;
     }
 
-    public ResponseMessageBuilder WithProperty(MapKey key, object value)
+    public ResponseMessageBuilder WithProperty(MapKey key, object? value)
     {
         map.Add(key, value);
         return this;

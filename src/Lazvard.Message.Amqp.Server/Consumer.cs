@@ -1,4 +1,5 @@
 ﻿using Lazvard.Message.Amqp.Server.Constants;
+using Microsoft.Azure.Amqp.Encoding;
 
 namespace Lazvard.Message.Amqp.Server;
 
@@ -22,6 +23,9 @@ public sealed class Consumer
     private readonly SendingAmqpLink link;
     private readonly IMessageQueue messageQueue;
     private readonly Action onCreditAvailable;
+    private readonly AmqpSymbol lockLostError;
+    // the name of the link for the locks of the queue
+    private readonly string lockHolder;
 
     private bool isReceiveAndDelete => link.Settings.SettleType == SettleMode.SettleOnSend;
 
@@ -45,9 +49,18 @@ public sealed class Consumer
         this.link = link;
         this.messageQueue = messageQueue;
         this.onCreditAvailable = onCreditAvailable;
+        // the messages of a session don't have their own lock, they are locked as long as the session is
+        var requiresSession = messageQueue is ISessionMessageQueue { RequiresSession: true };
+        lockLostError = requiresSession
+            ? ManagementConstants.Errors.SessionLockLostError
+            : ManagementConstants.Errors.MessageLockLostError;
+        lockHolder = requiresSession ? GetSessionHolderName(link.Name) : link.Name;
         this.link.RegisterCreditListener(OnCredit);
         this.link.RegisterDispositionListener(OnDisposition);
     }
+
+    /// <inheritdoc cref="LinkExtension.GetSessionHolderName"/>
+    public string GetSessionHolderName(string linkName) => link.GetSessionHolderName(linkName);
 
     private void OnDisposition(Delivery delivery)
     {
@@ -67,13 +80,13 @@ public sealed class Consumer
 
     private bool TryDisposeMessage(Guid lockToken, DeliveryState state) => state switch
     {
-        Accepted => messageQueue.TryRemove(lockToken, link.Name),
+        Accepted => messageQueue.TryRemove(lockToken, lockHolder),
         // the reason, the description and the modified properties are in the error info
-        Rejected rejected => messageQueue.TryDeadletter(lockToken, link.Name, rejected.Error?.Info),
+        Rejected rejected => messageQueue.TryDeadletter(lockToken, lockHolder, rejected.Error?.Info),
         Modified { UndeliverableHere: true } modified =>
-            messageQueue.TryDefer(lockToken, link.Name, modified.MessageAnnotations),
+            messageQueue.TryDefer(lockToken, lockHolder, modified.MessageAnnotations),
         Modified modified =>
-            messageQueue.TryRelease(lockToken, link.Name, modified.MessageAnnotations),
+            messageQueue.TryRelease(lockToken, lockHolder, modified.MessageAnnotations),
         _ => false,
     };
 
@@ -100,7 +113,7 @@ public sealed class Consumer
 
             var state = new Rejected
             {
-                Error = new Error() { Condition = ManagementConstants.Errors.MessageLockLostError }
+                Error = new Error() { Condition = lockLostError }
             };
 
             link.DisposeDelivery(delivery, false, state);
@@ -144,7 +157,7 @@ public sealed class Consumer
                 return DeliveryResult.NoCredit;
             }
 
-            var lockedMessage = messageQueue.TryLock(message, LinkName);
+            var lockedMessage = messageQueue.TryLock(message, lockHolder);
             if (!lockedMessage.IsSuccess)
             {
                 return DeliveryResult.MessageNotAvailable;
@@ -176,7 +189,7 @@ public sealed class Consumer
 
             if (isReceiveAndDelete)
             {
-                messageQueue.TryRemove(lockToken, LinkName);
+                messageQueue.TryRemove(lockToken, lockHolder);
             }
         }
         catch (Exception ex)
@@ -185,7 +198,7 @@ public sealed class Consumer
                  message.GetSequenceNumber(), LinkName);
 
             // it counts as a delivery, so a message that can't be sent ends up in the dead-letter queue
-            messageQueue.TryRelease(lockToken, LinkName);
+            messageQueue.TryRelease(lockToken, lockHolder);
         }
     }
 }

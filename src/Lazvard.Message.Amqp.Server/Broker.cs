@@ -135,9 +135,8 @@ public partial class Broker : IRuntimeProvider
                 throw new AmqpException(AmqpErrorCode.NotFound, $"Can't find node '{nodeName}'");
             }
 
-            node.OnAttachLink(link);
-
-            return new CompletedAsyncResult(callback, state);
+            // it can take a while, e.g. to wait for the next available session
+            return TaskToAsyncResult.Begin(node.OnAttachLinkAsync(link), callback, state);
         }
 
         throw new AmqpException(AmqpErrorCode.NotImplemented, "Not supporting this operation");
@@ -169,5 +168,6 @@ public partial class Broker : IRuntimeProvider
 
     public void EndOpenLink(IAsyncResult result)
     {
+        TaskToAsyncResult.End(result);
     }
 }

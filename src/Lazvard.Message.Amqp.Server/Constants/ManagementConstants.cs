@@ -27,6 +27,7 @@ internal class ManagementConstants
         public const string RenewSessionLockOperation = AmqpConstants.Vendor + ":renew-session-lock";
         public const string SetSessionStateOperation = AmqpConstants.Vendor + ":set-session-state";
         public const string GetSessionStateOperation = AmqpConstants.Vendor + ":get-session-state";
+        public const string GetMessageSessionsOperation = AmqpConstants.Vendor + ":get-message-sessions";
         public const string PeekMessageOperation = AmqpConstants.Vendor + ":peek-message";
         public const string AddRuleOperation = AmqpConstants.Vendor + ":add-rule";
         public const string RemoveRuleOperation = AmqpConstants.Vendor + ":remove-rule";
@@ -47,6 +48,8 @@ internal class ManagementConstants
         public static readonly MapKey Expirations = new("expirations");
         public static readonly MapKey Expiration = new("expiration");
         public static readonly MapKey SessionId = new("session-id");
+        public static readonly MapKey SessionIds = new("sessions-ids");
+        public static readonly MapKey LastUpdatedTime = new("last-updated-time");
         public static readonly MapKey MessageId = new("message-id");
         public static readonly MapKey PartitionKey = new("partition-key");
         public static readonly MapKey ViaPartitionKey = new("via-partition-key");

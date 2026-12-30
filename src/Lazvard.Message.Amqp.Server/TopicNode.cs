@@ -26,8 +26,8 @@ sealed class TopicNode : Node
         }
     }
 
-    public override void OnAttachSendingLink(SendingAmqpLink link)
+    public override Task OnAttachSendingLinkAsync(SendingAmqpLink link)
     {
-        subscriptionHandler.OnAttachSendingLink(link);
+        return subscriptionHandler.OnAttachSendingLinkAsync(link);
     }
 }

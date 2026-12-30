@@ -15,6 +15,11 @@ public class TopicSubscriptionConfig
     public int MaxDeliveryCount { get; set; } = 50;
     public Duration TimeToLive { get; set; } = Duration.FromDays(14);
 
+    /// <summary>
+    /// Only the messages with a session id are accepted, and they can only be received by the session receivers
+    /// </summary>
+    public bool RequiresSession { get; set; }
+
     public string FullName => $"{TopicName}/{Name}";
 
     internal TopicSubscriptionConfig SetTopicName(string name)
