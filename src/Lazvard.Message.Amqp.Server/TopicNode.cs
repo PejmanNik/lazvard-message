@@ -1,33 +1,19 @@
-﻿using System.Collections.Concurrent;
+using Lazvard.Message.Amqp.Server.Management;
 
 namespace Lazvard.Message.Amqp.Server;
 
-sealed class TopicNode : Node
+/// <param name="management">The clients schedule the messages in the topic itself, but they can't receive from it</param>
+internal sealed class TopicNode(
+    string name,
+    Topic topic,
+    ManagementEndpoint management,
+    IEnumerable<KeyValuePair<string, MessageEntity>> subscriptions,
+    ILoggerFactory loggerFactory) : EntityNode(name, topic, loggerFactory)
 {
-    private readonly SubscriptionHandler subscriptionHandler;
-    private readonly ILoggerFactory loggerFactory;
-    private readonly ConcurrentDictionary<Guid, Publisher> publishers;
+    private readonly Dictionary<string, MessageEntity> subscriptions = new(subscriptions, StringComparer.OrdinalIgnoreCase);
 
-    public TopicNode(TopicConfig config, SubscriptionHandler subscriptionHandler, ILoggerFactory loggerFactory) : base(config.Name)
-    {
-        this.subscriptionHandler = subscriptionHandler;
-        this.loggerFactory = loggerFactory;
-        publishers = new(2, 5);
+    protected override MessageEntity? FindEntity(string subscription) => subscriptions.GetValueOrDefault(subscription);
 
-    }
-
-    public override void OnAttachReceivingLink(ReceivingAmqpLink link)
-    {
-        var id = Guid.NewGuid();
-
-        if (publishers.TryAdd(id, new Publisher(link, subscriptionHandler, loggerFactory)))
-        {
-            link.Closed += new EventHandler((s, e) => publishers.TryRemove(id, out _));
-        }
-    }
-
-    public override Task OnAttachSendingLinkAsync(SendingAmqpLink link)
-    {
-        return subscriptionHandler.OnAttachSendingLinkAsync(link);
-    }
+    protected override ManagementEndpoint? FindManagement(AddressParser.AddressInfo address) =>
+        address is { Subscription: "", IsDeadletter: false } ? management : base.FindManagement(address);
 }

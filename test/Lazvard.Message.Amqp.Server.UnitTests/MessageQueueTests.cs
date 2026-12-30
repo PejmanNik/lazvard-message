@@ -17,7 +17,8 @@ public class MessageQueueTests
     private DateTime UtcNow => timeProvider.GetUtcNow().UtcDateTime;
 
     private MessageQueue CreateQueue(IMessageQueue? deadletterQueue = null) => new(
-        new TopicSubscriptionConfig("sub")
+        "sub",
+        new QueueConfig("sub")
         {
             LockDuration = Duration.FromSeconds((uint)lockDuration.TotalSeconds),
             TimeToLive = Duration.FromSeconds((uint)timeToLive.TotalSeconds),

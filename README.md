@@ -65,6 +65,10 @@ RequiresSession = true
 
 As in Azure Service Bus, only the session receivers and processors can receive from these entities, and every message needs a `SessionId`. A queue rejects a message without it, and a subscription moves it to its dead-letter queue. The non-exclusive sessions are not supported.
 
+## Scheduled Messages
+
+The scheduled messages are supported in the queues and the topics without any configuration, both by scheduling them (`ScheduleMessageAsync`) and by sending them with a `ScheduledEnqueueTime`. As in Azure Service Bus, a scheduled message gets a new sequence number when it's enqueued, so the returned sequence number can only be used to cancel it before that. The scheduled messages of a topic are not visible in its subscriptions until they are enqueued.
+
 ## Different behavior
 
 In addition to the standard AMQP protocol, the simulator's behavior largely relies on reverse engineering the Azure Service Bus client library and test suite. As a result, it is possible to encounter varying behaviors between the simulator and the actual Service Bus. If you come across any inconsistency, please create an issue with a failed test case or at least provide a sample code illustrating the misbehavior.
@@ -73,7 +77,6 @@ In addition to the standard AMQP protocol, the simulator's behavior largely reli
 
 While the primary goal of this project is to simulate all Azure Service Bus behaviors and features, there are currently some features that are not included:
 
-- Scheduled messages
 - Transactions
 - Duplicate detection
 - Messages Expiration

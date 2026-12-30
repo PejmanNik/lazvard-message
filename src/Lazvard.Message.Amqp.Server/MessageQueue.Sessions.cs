@@ -4,15 +4,11 @@ namespace Lazvard.Message.Amqp.Server;
 
 /// <summary>
 /// A queue that delivers the messages of each session in order, to the only link that holds the lock of the session.
+/// The session operations are only valid when <see cref="IMessageTarget.RequiresSession"/> is true.
 /// The link names should be unique among all of the connections, a link can only hold or wait for one session
 /// </summary>
 public interface ISessionMessageQueue : IMessageQueue
 {
-    /// <summary>
-    /// The session operations are only valid when it's true
-    /// </summary>
-    bool RequiresSession { get; }
-
     /// <summary>
     /// Lock the session, even if it doesn't have any messages yet
     /// </summary>
@@ -51,8 +47,6 @@ public interface ISessionMessageQueue : IMessageQueue
 public sealed partial class MessageQueue
 {
     private sealed record SessionWaiter(string LinkName, TaskCompletionSource<SessionLock> Source);
-
-    private static readonly TimeSpan maxTimerDelay = TimeSpan.FromDays(1);
 
     private const string linkInUseError = "Another link with the same name already holds or waits for a session.";
 
@@ -141,17 +135,12 @@ public sealed partial class MessageQueue
         session.Lock = sessionLock;
         sessionLocks[linkName] = sessionLock;
         sessionLock.Timer = timeProvider.CreateTimer(
-            _ => OnSessionLockTimer(sessionLock), null, GetTimerDelay(sessionLock), Timeout.InfiniteTimeSpan);
+            _ => OnSessionLockTimer(sessionLock), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        sessionLock.Timer.FireAt(sessionLock.LockedUntil, timeProvider);
 
         Log.SessionLocked(logger, session.Id, sessionLock.LockedUntil, linkName, name);
 
         return sessionLock;
-    }
-
-    private TimeSpan GetTimerDelay(SessionLock sessionLock)
-    {
-        var delay = Math.Ceiling((sessionLock.LockedUntil - UtcNow).TotalMilliseconds);
-        return TimeSpan.FromMilliseconds(Math.Clamp(delay, 1, maxTimerDelay.TotalMilliseconds));
     }
 
     private void OnSessionLockTimer(SessionLock sessionLock)
@@ -165,7 +154,7 @@ public sealed partial class MessageQueue
                 // it's renewed in the meantime
                 if (sessionLock.LockedUntil > UtcNow)
                 {
-                    sessionLock.Timer?.Change(GetTimerDelay(sessionLock), Timeout.InfiniteTimeSpan);
+                    sessionLock.Timer?.FireAt(sessionLock.LockedUntil, timeProvider);
                     return;
                 }
 
@@ -258,7 +247,7 @@ public sealed partial class MessageQueue
 
         try
         {
-            var maxTimeout = timeout < maxTimerDelay ? timeout : maxTimerDelay;
+            var maxTimeout = timeout < TimeProviderExtension.MaxTimerDelay ? timeout : TimeProviderExtension.MaxTimerDelay;
             return await waiter.Value.Source.Task.WaitAsync(maxTimeout, timeProvider, cancellationToken);
         }
         catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
@@ -361,7 +350,7 @@ public sealed partial class MessageQueue
 
             for (var item = stateUpdatedAfter is null ? firstItem : null; item is not null; item = item.Next)
             {
-                if (!item.IsDeferred) sessionIds.Add(item.Session!.Id);
+                if (!item.IsDeferred && !item.IsScheduled) sessionIds.Add(item.Session!.Id);
             }
 
             // the clients read them page by page

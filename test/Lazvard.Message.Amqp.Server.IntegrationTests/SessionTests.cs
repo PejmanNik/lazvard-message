@@ -26,7 +26,7 @@ public class SessionTests : IClientFixture
     }
 
     private static ServiceBusClient CreateClient(TimeSpan tryTimeout) => new(
-        $"Endpoint=sb://localhost:{ServerFixture.Port}/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=1;UseDevelopmentEmulator=true;",
+        ClientFixture.GetConnectionString(ServerFixture.Port),
         new ServiceBusClientOptions { RetryOptions = new ServiceBusRetryOptions { TryTimeout = tryTimeout, MaxRetries = 0 } });
 
     private static async Task<List<string>> ReceiveAllAsync(ServiceBusSessionReceiver receiver, int count)
@@ -115,19 +115,6 @@ public class SessionTests : IClientFixture
     }
 
     [Fact]
-    public async Task AcceptNextSession_NoSession_TimesOut()
-    {
-        await using var shortClient = CreateClient(TimeSpan.FromSeconds(1));
-
-        var exception = await Assert.ThrowsAsync<ServiceBusException>(() =>
-            shortClient.AcceptNextSessionAsync(SessionQueues.Timeout));
-
-        Assert.Equal(ServiceBusFailureReason.ServiceTimeout, exception.Reason);
-        // it's the answer of the server, not the timeout of the client
-        Assert.Contains("There is no available session", exception.ToString());
-    }
-
-    [Fact]
     public async Task AcceptSession_AlreadyLocked_Fails()
     {
         await using var receiver = await client.AcceptSessionAsync(SessionQueues.Locked, "a");
@@ -159,33 +146,6 @@ public class SessionTests : IClientFixture
         var abandoned = await last.ReceiveMessageAsync(waitTime);
         Assert.Equal("1", abandoned.Body.ToString());
         Assert.Equal(2, abandoned.DeliveryCount);
-    }
-
-    [Fact]
-    public async Task LockExpiration_ReleasesTheSession()
-    {
-        await SendAsync(SessionQueues.Expiration, ("a", "1"));
-
-        await using var receiver1 = await client.AcceptSessionAsync(SessionQueues.Expiration, "a");
-        var message1 = await receiver1.ReceiveMessageAsync(waitTime);
-
-        // keep it longer than the lock duration
-        for (var i = 0; i < 3; i++)
-        {
-            await Task.Delay(600);
-            var before = receiver1.SessionLockedUntil;
-            await receiver1.RenewSessionLockAsync();
-            Assert.True(receiver1.SessionLockedUntil > before);
-        }
-
-        await using var receiver2 = await client.AcceptNextSessionAsync(SessionQueues.Expiration).WaitAsync(waitTime);
-        Assert.Equal("a", receiver2.SessionId);
-        Assert.Equal(2, (await receiver2.ReceiveMessageAsync(waitTime)).DeliveryCount);
-
-        Assert.True(receiver1.IsClosed);
-        // the client disposes the receiver as soon as the server closes its link
-        await Assert.ThrowsAnyAsync<Exception>(() => receiver1.CompleteMessageAsync(message1));
-        Assert.NotNull(await receiver2.PeekMessageAsync(0));
     }
 
     [Fact]
@@ -384,10 +344,10 @@ public class SessionTests : IClientFixture
     private static readonly AmqpSymbol filterName = "com.microsoft:session-filter";
     private static readonly TimeSpan amqpTimeout = TimeSpan.FromSeconds(3);
 
-    private static async Task<(AmqpConnection, ReceivingAmqpLink)> OpenLinkAsync(
-        string queue, object? filter, string? linkName = null)
+    internal static async Task<(AmqpConnection, ReceivingAmqpLink)> OpenLinkAsync(
+        string queue, object? filter, string? linkName = null, int? port = null)
     {
-        var connection = await new AmqpConnectionFactory().OpenConnectionAsync($"amqp://localhost:{ServerFixture.Port}", amqpTimeout);
+        var connection = await new AmqpConnectionFactory().OpenConnectionAsync($"amqp://localhost:{port ?? ServerFixture.Port}", amqpTimeout);
         var session = connection.CreateSession(new AmqpSessionSettings());
         await session.OpenAsync(amqpTimeout);
 
@@ -487,20 +447,5 @@ public class SessionTests : IClientFixture
         Assert.Equal("c", GetSessionId(link3));
 
         foreach (var connection in new[] { connection1, connection2, connection3 }) await connection.CloseAsync(amqpTimeout);
-    }
-
-    [Fact]
-    public async Task LockExpiration_ClosesTheLinkWithSessionLockLost()
-    {
-        var (connection, link) = await OpenLinkAsync(SessionQueues.Expiration, "raw");
-        var closed = new TaskCompletionSource();
-        link.SafeAddClosed((_, _) => closed.TrySetResult());
-
-        await closed.Task.WaitAsync(amqpTimeout);
-
-        var exception = Assert.IsType<AmqpException>(link.TerminalException);
-        Assert.Equal("com.microsoft:session-lock-lost", exception.Error.Condition.Value);
-
-        await connection.CloseAsync(amqpTimeout);
     }
 }

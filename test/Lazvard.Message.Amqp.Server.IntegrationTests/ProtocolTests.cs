@@ -59,6 +59,10 @@ public sealed class ProtocolTests : IAsyncLifetime
         Assert.Equal(400, (await RequestAsync("com.microsoft:update-disposition", new AmqpMap())).Status);
         Assert.Equal(400, (await RequestAsync("com.microsoft:receive-by-sequence-number", new AmqpMap())).Status);
         Assert.Equal(400, (await RequestAsync("com.microsoft:peek-message", new AmqpMap())).Status);
+        Assert.Equal(400, (await RequestAsync("com.microsoft:schedule-message", new AmqpMap())).Status);
+        Assert.Equal(400, (await RequestAsync("com.microsoft:schedule-message",
+            CreateMap(("messages", new List<AmqpMap> { CreateMap(("message-id", "a")) })))).Status);
+        Assert.Equal(400, (await RequestAsync("com.microsoft:cancel-scheduled-message", new AmqpMap())).Status);
         Assert.Equal(400, (await RequestAsync("com.microsoft:renew-lock", CreateMap(("lock-tokens", new[] { Guid.NewGuid() })), linkName: null)).Status);
     }
 

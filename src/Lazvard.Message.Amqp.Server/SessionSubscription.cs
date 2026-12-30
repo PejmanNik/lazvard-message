@@ -12,28 +12,16 @@ public sealed class SessionSubscription : ISubscription
     private readonly ILogger logger;
     private readonly string name;
 
-    public string Name { get; }
-
     public SessionSubscription(
-        TopicSubscriptionConfig config,
+        string name,
         ISessionMessageQueue messageQueue,
         ConsumerFactory consumerFactory,
         ILoggerFactory loggerFactory)
     {
-        Name = config.Name;
-        name = config.FullName;
+        this.name = name;
         this.messageQueue = messageQueue;
         this.consumerFactory = consumerFactory;
         logger = loggerFactory.CreateLogger<SessionSubscription>();
-    }
-
-    // only the management links are found by their address
-    public bool HasAddress(Address address) => false;
-
-    public void Write(AmqpMessage message)
-    {
-        var sequenceNumber = messageQueue.Enqueue(message);
-        Log.MessageWritten(logger, sequenceNumber, name);
     }
 
     public async Task OnAttachSendingLinkAsync(SendingAmqpLink link)

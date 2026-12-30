@@ -15,8 +15,6 @@ interface IExpirationList
 /// </summary>
 public class ExpirationList : IExpirationList
 {
-    private static readonly TimeSpan maxDelay = TimeSpan.FromDays(1);
-
     private readonly Lock syncLock = new();
     private readonly Dictionary<(Guid, string), BrokerMessage> items = [];
     // can have stale entries for the removed or renewed messages, they are ignored when they are due
@@ -95,7 +93,7 @@ public class ExpirationList : IExpirationList
         }
     }
 
-    private DateTime UtcNow => timeProvider.GetUtcNow().UtcDateTime;
+    private DateTime UtcNow => timeProvider.GetUtcDateTime();
 
     private bool IsExpired(BrokerMessage message) => message.LockedUntil <= UtcNow;
 
@@ -133,9 +131,6 @@ public class ExpirationList : IExpirationList
             return;
         }
 
-        var delay = Math.Ceiling((earliest - UtcNow).TotalMilliseconds);
-        timer.Change(
-            TimeSpan.FromMilliseconds(Math.Clamp(delay, 1, maxDelay.TotalMilliseconds)),
-            Timeout.InfiniteTimeSpan);
+        timer.FireAt(earliest, timeProvider);
     }
 }

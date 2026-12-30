@@ -8,10 +8,11 @@ static class AddressParser
 
     public class AddressInfo
     {
-        public AddressInfo(string node, string subscription, bool isManagement)
+        public AddressInfo(string node, string subscription, bool isDeadletter, bool isManagement)
         {
             Node = node;
             Subscription = subscription;
+            IsDeadletter = isDeadletter;
             IsManagement = isManagement;
         }
 
@@ -21,10 +22,11 @@ static class AddressParser
         public string Node { get; }
 
         /// <summary>
-        /// The subscription name followed by its sub-queues, e.g. `sub/$deadletterqueue/$management`.
-        /// Queues have an empty subscription name, so their dead-letter queue is `/$deadletterqueue`
+        /// The subscription name, it's empty when the address is a queue or the topic itself
         /// </summary>
         public string Subscription { get; }
+
+        public bool IsDeadletter { get; }
 
         public bool IsManagement { get; }
     }
@@ -47,10 +49,7 @@ static class AddressParser
             parts.RemoveRange(parts.Count - 2, 2);
         }
 
-        if (isDeadletter) subscription += $"/{SubscriptionConstants.DeadletterQueue}";
-        if (isManagement) subscription += $"/{SubscriptionConstants.Management}";
-
-        return new AddressInfo(string.Join("/", parts), subscription, isManagement);
+        return new AddressInfo(string.Join("/", parts), subscription, isDeadletter, isManagement);
     }
 
     private static bool RemoveSuffix(List<string> parts, string suffix)

@@ -12,7 +12,8 @@ public class SessionQueueTests
     private readonly FakeTimeProvider timeProvider = new();
 
     private MessageQueue CreateQueue(IMessageQueue? deadletterQueue = null, bool requiresSession = true) => new(
-        new TopicSubscriptionConfig("sub")
+        "sub",
+        new QueueConfig("sub")
         {
             LockDuration = Duration.FromSeconds((uint)lockDuration.TotalSeconds),
             MaxDeliveryCount = 2,

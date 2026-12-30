@@ -4,10 +4,8 @@ using System.Diagnostics.CodeAnalysis;
 
 namespace Lazvard.Message.Amqp.Server;
 
-public interface IMessageQueue
+public interface IMessageQueue : IMessageTarget
 {
-    long Enqueue(AmqpMessage message);
-
     /// <summary>
     /// Wait for the available message with the lowest sequence number
     /// </summary>
@@ -65,8 +63,8 @@ public interface IMessageQueue
 
 public sealed partial class MessageQueue : ISessionMessageQueue, IDisposable
 {
-    // guards the messages and their state, the only other locks that can be
-    // acquired while holding it are the dead-letter queue's and lockedItems' ones
+    // guards the messages and their state, the only other locks that can be acquired while holding it
+    // are lockedItems' one and the ones of the dead-letter queue
     private readonly Lock syncLock = new();
     private readonly Dictionary<long, BrokerMessage> items = [];
     // all of the messages in the order of the sequence number
@@ -80,6 +78,7 @@ public sealed partial class MessageQueue : ISessionMessageQueue, IDisposable
     private readonly TimeProvider timeProvider;
     private readonly ILogger<MessageQueue> logger;
     private readonly IMessageQueue? deadletterQueue;
+    private readonly MessageScheduler<BrokerMessage> scheduler;
     private readonly string name;
     private readonly int maxDeliveryCount;
     private readonly TimeSpan lockDuration;
@@ -88,24 +87,26 @@ public sealed partial class MessageQueue : ISessionMessageQueue, IDisposable
 
     /// <param name="timeProvider">The source of the current time and the timers, the default is the system clock</param>
     public MessageQueue(
-        TopicSubscriptionConfig topicSubscriptionConfig,
+        string name,
+        MessageEntityConfig config,
         CancellationToken stopToken,
         IMessageQueue? deadletterQueue,
         ILoggerFactory loggerFactory,
         TimeProvider? timeProvider = null)
     {
-        name = topicSubscriptionConfig.FullName;
-        maxDeliveryCount = topicSubscriptionConfig.MaxDeliveryCount;
-        lockDuration = topicSubscriptionConfig.LockDuration.ToTimeSpan();
-        timeToLive = topicSubscriptionConfig.TimeToLive.ToTimeSpan();
+        this.name = name;
+        maxDeliveryCount = config.MaxDeliveryCount;
+        lockDuration = config.LockDuration.ToTimeSpan();
+        timeToLive = config.TimeToLive.ToTimeSpan();
         logger = loggerFactory.CreateLogger<MessageQueue>();
         this.timeProvider = timeProvider ?? TimeProvider.System;
         lockedItems = new ExpirationList(OnLockExpiration, this.timeProvider, stopToken);
         this.deadletterQueue = deadletterQueue;
-        RequiresSession = topicSubscriptionConfig.RequiresSession;
+        scheduler = new(name, syncLock, EnqueueScheduled, this.timeProvider, logger, stopToken);
+        RequiresSession = config.RequiresSession;
     }
 
-    private DateTime UtcNow => timeProvider.GetUtcNow().UtcDateTime;
+    private DateTime UtcNow => timeProvider.GetUtcDateTime();
 
     private void OnLockExpiration(BrokerMessage message)
     {
@@ -126,21 +127,22 @@ public sealed partial class MessageQueue : ISessionMessageQueue, IDisposable
 
     public long Enqueue(AmqpMessage message)
     {
-        var storedMessage = message.CreateStoredMessage();
-        var now = UtcNow;
-        var messageTimeToLive = GetTimeToLive(storedMessage.Header);
+        return message.GetScheduledEnqueueTime() is { } dueTime && dueTime > UtcNow
+            ? Schedule(message, dueTime)
+            : EnqueueNow(message);
+    }
 
-        var annotations = storedMessage.MessageAnnotations.Map;
-        annotations[AmqpMessageConstants.EnqueuedTime] = now;
-        annotations[AmqpMessageConstants.MessageState] = AmqpMessageConstants.ActiveState;
+    private long EnqueueNow(AmqpMessage message)
+    {
+        var now = UtcNow;
+        var storedMessage = CreateStoredMessage(message, now, AmqpMessageConstants.ActiveState);
 
         var header = storedMessage.Header;
-        header.DeliveryCount ??= 0;
+        var messageTimeToLive = GetTimeToLive(header);
         // it's in milliseconds and can't hold more than 49 days, clients use the expiry time in that case
         header.Ttl = (uint)Math.Min(messageTimeToLive.TotalMilliseconds, uint.MaxValue);
 
         var properties = storedMessage.Properties;
-        properties.MessageId ??= Guid.NewGuid();
         properties.CreationTime = now;
         properties.AbsoluteExpiryTime = messageTimeToLive < DateTime.MaxValue - now
             ? now + messageTimeToLive
@@ -153,17 +155,70 @@ public sealed partial class MessageQueue : ISessionMessageQueue, IDisposable
                 return DeadletterWithoutSession(storedMessage);
             }
 
-            var messageSeqNo = ++sequenceNo;
-            object boxedSeqNo = messageSeqNo;
-            annotations[AmqpMessageConstants.SequenceNumber] = boxedSeqNo;
-            annotations[AmqpMessageConstants.EnqueueSequenceNumber] = boxedSeqNo;
-
-            var item = new BrokerMessage(storedMessage, messageSeqNo);
-            AddItem(item);
+            var item = AddMessage(storedMessage);
             MakeAvailable(item);
+            Log.MessageWritten(logger, item.SequenceNumber, name);
 
-            return messageSeqNo;
+            return item.SequenceNumber;
         }
+    }
+
+    /// <summary>
+    /// Keep the message until it's due. It can be peeked or canceled, but it doesn't belong to its session yet
+    /// </summary>
+    private long Schedule(AmqpMessage message, DateTime dueTime)
+    {
+        var storedMessage = CreateStoredMessage(message, UtcNow, AmqpMessageConstants.ScheduledState);
+
+        lock (syncLock)
+        {
+            var item = AddMessage(storedMessage, isScheduled: true);
+            scheduler.Add(item.SequenceNumber, dueTime, item);
+
+            return item.SequenceNumber;
+        }
+    }
+
+    private long EnqueueScheduled(BrokerMessage item)
+    {
+        RemoveItem(item);
+        // it's like a message that is sent just now, so it gets a new sequence number
+        return EnqueueNow(item.Message);
+    }
+
+    public bool TryCancelScheduled(ReadOnlySpan<long> sequenceNumbers)
+    {
+        lock (syncLock) return scheduler.TryCancel(sequenceNumbers, RemoveItem);
+    }
+
+    private static AmqpMessage CreateStoredMessage(AmqpMessage message, DateTime enqueuedTime, object state)
+    {
+        var storedMessage = message.CreateStoredMessage();
+        storedMessage.Header.DeliveryCount ??= 0;
+        storedMessage.Properties.MessageId ??= Guid.NewGuid();
+
+        var annotations = storedMessage.MessageAnnotations.Map;
+        annotations[AmqpMessageConstants.EnqueuedTime] = enqueuedTime;
+        annotations[AmqpMessageConstants.MessageState] = state;
+
+        return storedMessage;
+    }
+
+    /// <summary>
+    /// Add the stored message to the end of the queue with a new sequence number
+    /// </summary>
+    private BrokerMessage AddMessage(AmqpMessage storedMessage, bool isScheduled = false)
+    {
+        var messageSeqNo = ++sequenceNo;
+        object boxedSeqNo = messageSeqNo;
+        var annotations = storedMessage.MessageAnnotations.Map;
+        annotations[AmqpMessageConstants.SequenceNumber] = boxedSeqNo;
+        annotations[AmqpMessageConstants.EnqueueSequenceNumber] = boxedSeqNo;
+
+        var item = new BrokerMessage(storedMessage, messageSeqNo) { IsScheduled = isScheduled };
+        AddItem(item);
+
+        return item;
     }
 
     private TimeSpan GetTimeToLive(Header header)
@@ -176,7 +231,7 @@ public sealed partial class MessageQueue : ISessionMessageQueue, IDisposable
     private void AddItem(BrokerMessage item)
     {
         items.Add(item.SequenceNumber, item);
-        if (RequiresSession) AddToSession(item);
+        if (RequiresSession && !item.IsScheduled) AddToSession(item);
 
         item.Previous = lastItem;
         if (lastItem is null) firstItem = item;
@@ -215,7 +270,8 @@ public sealed partial class MessageQueue : ISessionMessageQueue, IDisposable
 
     private bool TryGetUnlocked(AmqpMessage message, [NotNullWhen(true)] out BrokerMessage? item)
     {
-        return items.TryGetValue(message.GetSequenceNumber(), out item) && !item.IsLocked && !item.IsDeferred;
+        return items.TryGetValue(message.GetSequenceNumber(), out item)
+            && !item.IsLocked && !item.IsDeferred && !item.IsScheduled;
     }
 
     private void MakeAvailable(BrokerMessage item)
@@ -522,6 +578,7 @@ public sealed partial class MessageQueue : ISessionMessageQueue, IDisposable
 
     public void Dispose()
     {
+        scheduler.Dispose();
         semaphore.Dispose();
     }
 }

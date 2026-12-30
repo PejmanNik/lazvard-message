@@ -6,9 +6,11 @@ public sealed class ClientFixture : IAsyncDisposable
 
     public ClientFixture()
     {
-        string connectionString = $"Endpoint=sb://localhost:{ServerFixture.Port}/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=1;UseDevelopmentEmulator=true;";
-        Client = new(connectionString);
+        Client = new(GetConnectionString(ServerFixture.Port));
     }
+
+    public static string GetConnectionString(int port) =>
+        $"Endpoint=sb://localhost:{port}/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=1;UseDevelopmentEmulator=true;";
 
     public ValueTask DisposeAsync()
     {

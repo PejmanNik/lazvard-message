@@ -8,6 +8,12 @@ internal static partial class Log
     [LoggerMessage(LogLevel.Trace, "write message {MessageSeqNo} to subscription {Subscription} channel")]
     public static partial void MessageWritten(ILogger logger, long messageSeqNo, string subscription);
 
+    [LoggerMessage(LogLevel.Trace, "schedule message {MessageSeqNo} for {DueTime} in subscription {Subscription}")]
+    public static partial void MessageScheduled(ILogger logger, long messageSeqNo, DateTime dueTime, string subscription);
+
+    [LoggerMessage(LogLevel.Trace, "scheduled message {ScheduledSeqNo} is enqueued as message {MessageSeqNo} in subscription {Subscription}")]
+    public static partial void ScheduledMessageEnqueued(ILogger logger, long scheduledSeqNo, long messageSeqNo, string subscription);
+
     [LoggerMessage(LogLevel.Trace, "waiting to receive a message in subscription {Subscription}")]
     public static partial void WaitingForMessage(ILogger logger, string subscription);
 
