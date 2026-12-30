@@ -10,8 +10,13 @@ internal sealed class ServerFixture : IDisposable
 {
     private readonly Broker broker;
     private readonly CancellationTokenSource source;
+    // can be changed to run more than one test process at the same time
+    public static readonly int Port =
+        int.TryParse(Environment.GetEnvironmentVariable("LAZVARD_TEST_PORT"), out var port) ? port : 5671;
+
     public static CliConfig CliConfig = new()
     {
+        Port = Port,
         MaxMessageSize = 64 * 1024 * 1024,
         Topics =
             [
@@ -142,7 +147,7 @@ public sealed class TestLoggerProvider : ILoggerProvider
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
-            DiagnosticMessage message = new DiagnosticMessage($"{DateTime.Now:ss.fff} {formatter(state, exception)}");
+            DiagnosticMessage message = new DiagnosticMessage($"{DateTime.Now:ss.fff} {formatter(state, exception)} {exception}");
             testOutputHelper.OnMessage(message);
         }
     }

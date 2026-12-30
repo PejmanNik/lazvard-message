@@ -12,8 +12,8 @@ public class ConsumerFactory
         this.loggerFactory = loggerFactory;
     }
 
-    public Consumer Create(SendingAmqpLink link, IMessageQueue messageQueue, Action runDeliverMessages)
+    public Consumer Create(SendingAmqpLink link, IMessageQueue messageQueue, Action onCreditAvailable)
     {
-        return new Consumer(link, messageQueue, runDeliverMessages, loggerFactory);
+        return new Consumer(link, messageQueue, onCreditAvailable, loggerFactory);
     }
 }

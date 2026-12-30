@@ -1,30 +1,26 @@
 ﻿namespace Lazvard.Message.Amqp.Server.Helpers;
 
+/// <summary>
+/// A signal that is set while nobody is waiting is kept for the next waiter
+/// </summary>
 public sealed class AsyncAutoResetEvent
 {
     private readonly object syncLock = new();
-    private TaskCompletionSource taskSource;
+    private readonly SemaphoreSlim semaphore = new(0, 1);
 
-    public AsyncAutoResetEvent()
+    public Task WaitAsync(CancellationToken stopToken)
     {
-        taskSource = new TaskCompletionSource();
-    }
-
-    public async Task WaitAsync(CancellationToken stopToken)
-    {
-        await taskSource.Task.WaitAsync(stopToken);
-
-        lock (syncLock)
-        {
-            taskSource = new TaskCompletionSource();
-        }
+        return semaphore.WaitAsync(stopToken);
     }
 
     public void Set()
     {
         lock (syncLock)
         {
-            taskSource.TrySetResult();
+            if (semaphore.CurrentCount == 0)
+            {
+                semaphore.Release();
+            }
         }
     }
 }

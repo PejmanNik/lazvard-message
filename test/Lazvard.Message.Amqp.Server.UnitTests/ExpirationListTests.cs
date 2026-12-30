@@ -1,4 +1,4 @@
-using Microsoft.Azure.Amqp;
+﻿using Microsoft.Azure.Amqp;
 using Moq;
 
 namespace Lazvard.Message.Amqp.Server.UnitTests;
@@ -12,7 +12,6 @@ public class ExpirationListTests
     {
         onExpiration = new Mock<Action<BrokerMessage>>();
         target = new ExpirationList(
-            TimeSpan.FromMilliseconds(100),
             onExpiration.Object,
             CancellationToken.None);
     }

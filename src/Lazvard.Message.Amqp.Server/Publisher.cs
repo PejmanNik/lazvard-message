@@ -47,7 +47,7 @@ public sealed class Publisher
 
     private void ProcessManagementRequest(AmqpMessage message)
     {
-        var replyTo = message.Properties.ReplyTo;
+        var replyTo = message.Properties?.ReplyTo;
         var subscription = subscriptionHandler.GetSubscription(address!);
 
         if (subscription is null || replyTo is null || !subscription.HasAddress(replyTo))

@@ -18,7 +18,7 @@ public interface ISubscription
 public abstract class SubscriptionBase : ISubscription
 {
     private readonly CancellationToken stopToken;
-    private readonly AsyncAutoResetEvent emptyConsumerEvent;
+    private readonly AsyncAutoResetEvent creditEvent;
     private readonly ConsumerFactory consumerFactory;
 
     protected readonly ConcurrentDictionary<string, Consumer> consumers;
@@ -42,7 +42,7 @@ public abstract class SubscriptionBase : ISubscription
 
         logger = loggerFactory.CreateLogger<Subscription>();
         consumers = new(2, 5);
-        emptyConsumerEvent = new();
+        creditEvent = new();
 
         _ = Task.Run(ProcessIncomingMessages, stopToken);
     }
@@ -59,25 +59,30 @@ public abstract class SubscriptionBase : ISubscription
             sequenceNumber, config.FullName);
     }
 
+    /// <summary>
+    /// The unique id of the consumer in this subscription
+    /// </summary>
+    protected abstract string GetConsumerId(SendingAmqpLink link);
+
     public void OnAttachSendingLink(SendingAmqpLink link)
     {
-        var id = ((Target?)link.Settings.Target)?.Address?.ToString() ?? link.Name;
-        if (id is null)
+        var id = GetConsumerId(link);
+
+        if (!consumers.TryAdd(id, consumerFactory.Create(link, messageQueue, creditEvent.Set)))
         {
-            link.SafeClose(new AmqpException(AmqpErrorCode.InternalError, "The link address is not valid"));
+            link.SafeClose(new AmqpException(AmqpErrorCode.NotAllowed,
+                $"A link with address '{id}' already exists on '{config.FullName}'"));
             return;
         }
 
-        if (consumers.TryAdd(id, consumerFactory.Create(link, messageQueue, emptyConsumerEvent.Set)))
+        link.SafeAddClosed((s, e) =>
         {
-            link.Closed += new EventHandler((s, e) =>
-            {
-                logger.LogTrace("close link {Link}", link.Name);
-                consumers.TryRemove(id, out _);
-            });
-        }
+            logger.LogTrace("close link {Link}", link.Name);
+            consumers.TryRemove(id, out _);
+        });
     }
 
+    protected virtual bool CanProcessMessages() => consumers.Values.Any(x => x.HasCredit);
 
     private async Task ProcessIncomingMessages()
     {
@@ -95,27 +100,43 @@ public abstract class SubscriptionBase : ISubscription
 
                 // wait for receiving a message
                 var message = await messageQueue.DequeueAsync(stopToken);
-                if (!message.IsSuccess)
+
+                if (!CanProcessMessages())
                 {
+                    logger.LogTrace("no consumers to deliver the message {MessageSeqNo} in subscription {Subscription}, waiting...",
+                        message.GetTraceId(), config.FullName);
+
+                    // put it back, an older message can be released while waiting for an active consumer
+                    messageQueue.TryReEnqueue(message);
+                    while (!CanProcessMessages())
+                    {
+                        await creditEvent.WaitAsync(stopToken);
+                    }
+
                     continue;
                 }
 
-                var activeConsumers = consumers.Values.Where(x => !x.IsDrain);
-
-                if (!activeConsumers.Any())
+                await semaphoreSlim.WaitAsync(stopToken);
+                _ = Task.Run(() =>
                 {
-                    logger.LogTrace("no consumers to deliver the message {MessageSeqNo} in subscription {Subscription}, waiting...",
-                        message.Value.GetTraceId(), config.FullName);
-
-                    // wait for a active consumer
-                    await emptyConsumerEvent.WaitAsync(stopToken);
-                }
-
-                await semaphoreSlim.WaitAsync();
-                _ = Task.Run(
-                    () => ProcessIncomingMessage(message.Value, stopToken), stopToken)
-                    .ContinueWith(t => semaphoreSlim.Release()
-                );
+                    try
+                    {
+                        ProcessIncomingMessage(message, stopToken);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogError(ex, "Process message {MessageSeqNo} in subscription {Subscription} failed with exception",
+                            message.GetTraceId(), config.FullName);
+                    }
+                    finally
+                    {
+                        semaphoreSlim.Release();
+                    }
+                }, CancellationToken.None);
+            }
+            catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
+            {
+                return;
             }
             catch (Exception ex)
             {

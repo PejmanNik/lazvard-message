@@ -12,6 +12,7 @@ public record class BrokerMessage
     public Guid LockToken { get; init; }
     public string LockHolderLink { get; init; }
 
+    public long SequenceNumber => Message.GetSequenceNumber();
     public string TraceId => Message.GetTraceId();
 
     public BrokerMessage(AmqpMessage message)

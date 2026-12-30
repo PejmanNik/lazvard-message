@@ -132,6 +132,25 @@ static class AmqpMessageExtension
         return cloned;
     }
 
+    public static void SetApplicationProperties(this AmqpMessage message, IEnumerable<KeyValuePair<string, object>>? properties)
+    {
+        foreach (var property in properties ?? [])
+        {
+            // it's null for a received message without any application properties
+            message.ApplicationProperties ??= new ApplicationProperties();
+            message.ApplicationProperties.Map[property.Key] = property.Value;
+        }
+    }
+
+    public static IEnumerable<KeyValuePair<string, object>> ToProperties(this AmqpMap? map)
+    {
+        // AmqpMap doesn't implement the generic IEnumerable
+        foreach (var item in map ?? [])
+        {
+            yield return new(item.Key.ToString() ?? "", item.Value);
+        }
+    }
+
     /// <summary>
     /// A batched message carries one encoded AMQP message in each of its data sections
     /// </summary>
@@ -180,6 +199,6 @@ static class AmqpMessageExtension
     public static bool GetAppProperties(this AmqpMessage message, string key, [NotNullWhen(true)] out string? value)
     {
         value = null;
-        return message.ApplicationProperties.Map?.TryGetValue(key, out value) == true;
+        return message.ApplicationProperties?.Map.TryGetValue(key, out value) == true;
     }
 }
