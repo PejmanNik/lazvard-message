@@ -169,6 +169,11 @@ public sealed class Configuration
                 Value = config.LockDuration.ToString(),
                 Comment = "ISO 8601 lock duration for the subscription. The default value is 1 minute"
             },
+            [nameof(TopicSubscriptionConfig.RequiresSession)] = new TomlBoolean
+            {
+                Value = config.RequiresSession,
+                Comment = "Only accept the messages with a session id, and deliver them to the session receivers. The default value is false"
+            },
         };
     }
 
@@ -299,6 +304,7 @@ public sealed class Configuration
         {
             LockDuration = lockDuration,
             MaxDeliveryCount = (int)ReadInteger(node, nameof(TopicSubscriptionConfig.MaxDeliveryCount), defaults.MaxDeliveryCount, 1, int.MaxValue),
+            RequiresSession = ReadBoolean(node, nameof(TopicSubscriptionConfig.RequiresSession), defaults.RequiresSession),
         };
     }
 

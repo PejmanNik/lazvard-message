@@ -8,7 +8,12 @@ public interface ISubscription
     string Name { get; }
 
     bool HasAddress(Address address);
-    void OnAttachSendingLink(SendingAmqpLink link);
+
+    /// <summary>
+    /// The link is opened when the task is completed, or it's rejected when the task fails
+    /// </summary>
+    Task OnAttachSendingLinkAsync(SendingAmqpLink link);
+
     void Write(AmqpMessage message);
 }
 
@@ -73,7 +78,7 @@ public abstract class SubscriptionBase : ISubscription
     /// </summary>
     protected abstract string GetConsumerId(SendingAmqpLink link);
 
-    public void OnAttachSendingLink(SendingAmqpLink link)
+    public virtual Task OnAttachSendingLinkAsync(SendingAmqpLink link)
     {
         var id = GetConsumerId(link);
 
@@ -81,7 +86,7 @@ public abstract class SubscriptionBase : ISubscription
         {
             link.SafeClose(new AmqpException(AmqpErrorCode.NotAllowed,
                 $"A link with address '{id}' already exists on '{name}'"));
-            return;
+            return Task.CompletedTask;
         }
 
         UpdateConsumerList();
@@ -92,6 +97,8 @@ public abstract class SubscriptionBase : ISubscription
             consumers.TryRemove(id, out _);
             UpdateConsumerList();
         });
+
+        return Task.CompletedTask;
     }
 
     private void UpdateConsumerList()

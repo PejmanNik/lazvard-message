@@ -67,16 +67,22 @@ public sealed class Publisher
             return;
         }
 
-        if (message.MessageFormat == AmqpConstants.AmqpBatchedMessageFormat)
+        AmqpMessage[] messages = message.MessageFormat == AmqpConstants.AmqpBatchedMessageFormat
+            ? message.Unbatch()
+            : [message];
+
+        if (subscriptionHandler.IsSessionQueue && messages.Any(x => x.Properties?.GroupId is null))
         {
-            foreach (var item in message.Unbatch())
-            {
-                Write(item);
-            }
+            link.RejectMessage(message, new AmqpException(AmqpErrorCode.NotAllowed,
+                "The SessionId was not set on a message, and it cannot be sent to the entity. " +
+                "Entities that have session support enabled can only receive messages that have the SessionId set to a valid value."));
+
+            return;
         }
-        else
+
+        foreach (var item in messages)
         {
-            Write(message);
+            Write(item);
         }
 
         link.AcceptMessage(message, true);

@@ -31,10 +31,15 @@ public class SubscriptionHandler
     /// </summary>
     public ISubscription[] MessageSubscriptions { get; }
 
+    /// <summary>
+    /// A queue rejects the messages without a session id, but a topic accepts them for its other subscriptions
+    /// </summary>
+    public bool IsSessionQueue => MessageSubscriptions is [SessionSubscription { Name: "" }];
+
     public ISubscription? GetSubscription(Address address) =>
         subscriptions.GetValueOrDefault(AddressParser.Parse(address).Subscription.ToLowerInvariant());
 
-    public void OnAttachSendingLink(SendingAmqpLink link)
+    public Task OnAttachSendingLinkAsync(SendingAmqpLink link)
     {
         var address = ((Source)link.Settings.Source).Address;
 
@@ -45,7 +50,7 @@ public class SubscriptionHandler
         if (address is null)
         {
             link.SafeClose(new AmqpException(AmqpErrorCode.InternalError, "The subscription address is not valid."));
-            return;
+            return Task.CompletedTask;
         }
 
         var subscription = GetSubscription(address);
@@ -53,9 +58,9 @@ public class SubscriptionHandler
         {
             logger.LogWarning("can not find the subscription {Address}", address);
             link.SafeClose(new AmqpException(AmqpErrorCode.InternalError, "Can not find the subscription."));
-            return;
+            return Task.CompletedTask;
         }
 
-        subscription.OnAttachSendingLink(link);
+        return subscription.OnAttachSendingLinkAsync(link);
     }
 }

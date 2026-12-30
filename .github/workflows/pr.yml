@@ -18,8 +18,8 @@ jobs:
     name: Build and test
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "11.x"
       - name: build
@@ -32,7 +32,7 @@ jobs:
     name: Build and start the container
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: build image
         run: docker build -f Containerfile -t lazvard-message:pr .
       - name: check that it starts and stops

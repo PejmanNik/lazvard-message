@@ -17,6 +17,8 @@ public sealed class BrokerMessage
     internal BrokerMessage? Previous { get; set; }
     internal BrokerMessage? Next { get; set; }
     internal bool IsAvailable { get; set; }
+    // only the queues that require session set it
+    internal MessageSession? Session { get; set; }
 
     public BrokerMessage(AmqpMessage message, long sequenceNumber = 0)
     {

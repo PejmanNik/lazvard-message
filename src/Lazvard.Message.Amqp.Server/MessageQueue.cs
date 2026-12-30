@@ -55,13 +55,15 @@ public interface IMessageQueue
     /// <summary>
     /// Remove all of the deferred messages, or none of them if any of them is not available
     /// </summary>
-    Result<IReadOnlyList<AmqpMessage>> TryRemoveDeferred(ReadOnlySpan<long> sequenceNumbers);
+    /// <param name="linkName">The link that holds the session, it's only required for the session messages</param>
+    Result<IReadOnlyList<AmqpMessage>> TryRemoveDeferred(ReadOnlySpan<long> sequenceNumbers, string linkName = "");
 
     /// <param name="fromSequenceNumber">The first sequence number to return, inclusive</param>
-    IReadOnlyList<AmqpMessage> Peek(int maxMessages, long? fromSequenceNumber);
+    /// <param name="sessionId">Only return the messages of this session</param>
+    IReadOnlyList<AmqpMessage> Peek(int maxMessages, long? fromSequenceNumber, string? sessionId = null);
 }
 
-public sealed class MessageQueue : IMessageQueue, IDisposable
+public sealed partial class MessageQueue : ISessionMessageQueue, IDisposable
 {
     // guards the messages and their state, the only other locks that can be
     // acquired while holding it are the dead-letter queue's and lockedItems' ones
@@ -100,6 +102,7 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
         this.timeProvider = timeProvider ?? TimeProvider.System;
         lockedItems = new ExpirationList(OnLockExpiration, this.timeProvider, stopToken);
         this.deadletterQueue = deadletterQueue;
+        RequiresSession = topicSubscriptionConfig.RequiresSession;
     }
 
     private DateTime UtcNow => timeProvider.GetUtcNow().UtcDateTime;
@@ -145,6 +148,11 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
 
         lock (syncLock)
         {
+            if (RequiresSession && properties.GroupId is null)
+            {
+                return DeadletterWithoutSession(storedMessage);
+            }
+
             var messageSeqNo = ++sequenceNo;
             object boxedSeqNo = messageSeqNo;
             annotations[AmqpMessageConstants.SequenceNumber] = boxedSeqNo;
@@ -168,6 +176,7 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
     private void AddItem(BrokerMessage item)
     {
         items.Add(item.SequenceNumber, item);
+        if (RequiresSession) AddToSession(item);
 
         item.Previous = lastItem;
         if (lastItem is null) firstItem = item;
@@ -187,6 +196,7 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
         else item.Next.Previous = item.Previous;
 
         item.Previous = item.Next = null;
+        if (item.Session is not null) RemoveFromSession(item);
     }
 
     public bool TryReEnqueue(AmqpMessage message)
@@ -213,6 +223,13 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
         if (!item.IsAvailable)
         {
             item.IsAvailable = true;
+
+            if (item.Session is not null)
+            {
+                MakeAvailableInSession(item, item.Session);
+                return;
+            }
+
             availableItems.Enqueue(item, item.SequenceNumber);
             semaphore.Release();
         }
@@ -242,20 +259,23 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
     {
         lock (syncLock)
         {
-            return TryGetUnlocked(message, out var item) ? LockMessage(item, linkName) : Result.Fail();
+            return TryGetUnlocked(message, out var item) && CanLock(item, linkName) ? LockMessage(item, linkName) : Result.Fail();
         }
     }
 
     private AmqpMessage LockMessage(BrokerMessage item, string linkName)
     {
-        var lockedUntil = UtcNow + lockDuration;
+        var lockedUntil = item.Session?.Lock?.LockedUntil ?? UtcNow + lockDuration;
         var lockToken = Guid.NewGuid();
 
         // create it first, so a failure doesn't leave a locked message behind
         var copy = item.Message.CreateLockedCopy(lockToken, lockedUntil);
 
         item.IsAvailable = false;
-        lockedItems.TryAdd(item.Lock(lockToken, lockedUntil, linkName));
+
+        item.Lock(lockToken, lockedUntil, linkName);
+        if (item.Session is not null) item.Session.AddLocked(item);
+        else lockedItems.TryAdd(item);
 
         Log.MessageLocked(logger, lockToken, lockedUntil, item.SequenceNumber, name);
 
@@ -264,11 +284,29 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
 
     public bool IsLocked(Guid lockToken, string linkName)
     {
-        return lockedItems.TryGet(lockToken, linkName).IsSuccess;
+        if (!RequiresSession) return lockedItems.TryGet(lockToken, linkName).IsSuccess;
+
+        lock (syncLock)
+        {
+            return GetSession(linkName)?.LockedItems.ContainsKey(lockToken) == true;
+        }
+    }
+
+    /// <summary>
+    /// Remove the lock, but the message is still marked as locked
+    /// </summary>
+    private Result<BrokerMessage> TryRemoveLock(Guid lockToken, string linkName)
+    {
+        if (!RequiresSession) return lockedItems.TryRemove(lockToken, linkName);
+
+        return GetSession(linkName)?.LockedItems.Remove(lockToken, out var item) == true ? item : Result.Fail();
     }
 
     public Result<DateTime> TryRenewLocks(ReadOnlySpan<Guid> lockTokens, string linkName)
     {
+        // the lock of the session should be renewed instead
+        if (RequiresSession) return Result.Fail();
+
         lock (syncLock)
         {
             foreach (var lockToken in lockTokens)
@@ -299,7 +337,7 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
 
         lock (syncLock)
         {
-            var item = lockedItems.TryRemove(lockToken, linkName);
+            var item = TryRemoveLock(lockToken, linkName);
             if (!item.IsSuccess) return false;
 
             item.Value.Message.SetApplicationProperties(propertiesToModify);
@@ -319,7 +357,7 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
     {
         lock (syncLock)
         {
-            var item = lockedItems.TryRemove(lockToken, linkName);
+            var item = TryRemoveLock(lockToken, linkName);
             if (!item.IsSuccess) return false;
 
             item.Value.Message.SetApplicationProperties(propertiesToModify);
@@ -329,12 +367,18 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
         }
     }
 
-    private void ReleaseMessage(BrokerMessage item)
+    private void ReleaseMessage(BrokerMessage item, bool isDeliveryCounted = true)
     {
         item.Unlock();
 
         if (item.IsDeferred)
         {
+            return;
+        }
+
+        if (!isDeliveryCounted)
+        {
+            MakeAvailable(item);
             return;
         }
 
@@ -362,7 +406,7 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
     {
         lock (syncLock)
         {
-            var item = lockedItems.TryRemove(lockToken, linkName);
+            var item = TryRemoveLock(lockToken, linkName);
             if (!item.IsSuccess) return false;
 
             RemoveItem(item.Value);
@@ -388,7 +432,7 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
     {
         lock (syncLock)
         {
-            var item = lockedItems.TryRemove(lockToken, linkName);
+            var item = TryRemoveLock(lockToken, linkName);
             if (!item.IsSuccess) return false;
 
             item.Value.Defer();
@@ -403,7 +447,7 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
     {
         lock (syncLock)
         {
-            if (!AreDeferred(sequenceNumbers)) return Result.Fail();
+            if (!AreDeferred(sequenceNumbers, linkName)) return Result.Fail();
 
             var messages = new AmqpMessage[sequenceNumbers.Length];
             for (var i = 0; i < messages.Length; i++)
@@ -415,11 +459,11 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
         }
     }
 
-    public Result<IReadOnlyList<AmqpMessage>> TryRemoveDeferred(ReadOnlySpan<long> sequenceNumbers)
+    public Result<IReadOnlyList<AmqpMessage>> TryRemoveDeferred(ReadOnlySpan<long> sequenceNumbers, string linkName = "")
     {
         lock (syncLock)
         {
-            if (!AreDeferred(sequenceNumbers)) return Result.Fail();
+            if (!AreDeferred(sequenceNumbers, linkName)) return Result.Fail();
 
             var messages = new AmqpMessage[sequenceNumbers.Length];
             for (var i = 0; i < messages.Length; i++)
@@ -433,13 +477,14 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
         }
     }
 
-    private bool AreDeferred(ReadOnlySpan<long> sequenceNumbers)
+    private bool AreDeferred(ReadOnlySpan<long> sequenceNumbers, string linkName)
     {
         for (var i = 0; i < sequenceNumbers.Length; i++)
         {
             if (!items.TryGetValue(sequenceNumbers[i], out var item)
                 || !item.IsDeferred
                 || item.IsLocked
+                || !CanLock(item, linkName)
                 // the same message can't be received twice
                 || sequenceNumbers[..i].Contains(sequenceNumbers[i]))
             {
@@ -450,7 +495,7 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
         return true;
     }
 
-    public IReadOnlyList<AmqpMessage> Peek(int maxMessages, long? fromSequenceNumber)
+    public IReadOnlyList<AmqpMessage> Peek(int maxMessages, long? fromSequenceNumber, string? sessionId = null)
     {
         lock (syncLock)
         {
@@ -465,7 +510,10 @@ public sealed class MessageQueue : IMessageQueue, IDisposable
             var messages = new List<AmqpMessage>(Math.Clamp(maxMessages, 0, items.Count));
             for (; item is not null && messages.Count < maxMessages; item = item.Next)
             {
-                messages.Add(item.Message.CreateCopy());
+                if (sessionId is null || sessionId == item.Message.Properties.GroupId)
+                {
+                    messages.Add(item.Message.CreateCopy());
+                }
             }
 
             return messages;

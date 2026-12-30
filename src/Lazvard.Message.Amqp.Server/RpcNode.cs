@@ -19,7 +19,7 @@ public sealed class CbsNode : Node
         link.SetTotalLinkCredit(100u, true, true);
     }
 
-    public override void OnAttachSendingLink(SendingAmqpLink link)
+    public override Task OnAttachSendingLinkAsync(SendingAmqpLink link)
     {
         Address replyTo = link.Settings.Address(false) ?? link.Settings.LinkName;
         if (senders.TryAdd(replyTo, link))
@@ -31,6 +31,8 @@ public sealed class CbsNode : Node
             link.SafeClose(new AmqpException(AmqpErrorCode.NotAllowed,
                 $"A link with return target address '{replyTo}' already exists on node '{Name}'"));
         }
+
+        return Task.CompletedTask;
     }
 
     void OnLinkClose(object? sender, EventArgs args)

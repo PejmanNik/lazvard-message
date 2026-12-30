@@ -38,6 +38,20 @@ internal sealed class ServerFixture : IDisposable
                     new TopicSubscriptionConfig("Subscription2")
                 }),
                 new TopicConfig("EmptyTopic", []),
+                new TopicConfig("SessionTopic", new []
+                {
+                    new TopicSubscriptionConfig("Sessions") { RequiresSession = true },
+                    new TopicSubscriptionConfig("Plain")
+                }),
+                .. SessionQueues.All.Select(x => new TopicConfig(x, new []
+                {
+                    new TopicSubscriptionConfig("")
+                    {
+                        RequiresSession = true,
+                        MaxDeliveryCount = 2,
+                        LockDuration = Duration.FromSeconds(x == SessionQueues.Expiration ? 1u : 60u),
+                    }
+                })),
                 .. IsolatedQueues.All.Select(x => new TopicConfig(x, new []
                 {
                     new TopicSubscriptionConfig("")
@@ -103,6 +117,40 @@ internal static class IsolatedQueues
         Peek, PeekFrom, Renew, Defer, PartialDefer, DeadLetter, DeadLetterPeek, DeadLetterReason, DeadLetterDeferred,
         MaxDelivery, ReplyTo, Batch, MixedCase, Nested, Credit, ReceiveAndDelete, SharedIdentifier,
         ModifiedProperties, TimeToLive, Prefetch, LargeBody, Protocol
+    ];
+}
+
+/// <summary>
+/// The queues that require sessions, each of them is used by only one test
+/// </summary>
+internal static class SessionQueues
+{
+    public const string Order = "SessionOrder";
+    public const string Next = "SessionNext";
+    public const string Wait = "SessionWait";
+    public const string Cancel = "SessionCancel";
+    public const string Timeout = "SessionTimeout";
+    public const string Locked = "SessionLocked";
+    public const string Close = "SessionClose";
+    public const string Expiration = "SessionExpiration";
+    public const string State = "SessionState";
+    public const string Defer = "SessionDefer";
+    public const string Peek = "SessionPeek";
+    public const string DeadLetter = "SessionDeadLetter";
+    public const string ReceiveAndDelete = "SessionReceiveAndDelete";
+    public const string Invalid = "SessionInvalid";
+    public const string List = "SessionList";
+    public const string Processor = "SessionProcessor";
+    public const string Prefetch = "SessionPrefetch";
+    public const string Described = "SessionDescribed";
+    public const string SameLinkName = "SessionSameLinkName";
+    public const string SameLinkNameHeld = "SessionSameLinkNameHeld";
+
+    public static readonly string[] All =
+    [
+        Order, Next, Wait, Cancel, Timeout, Locked, Close, Expiration, State, Defer, Peek, DeadLetter,
+        ReceiveAndDelete, Invalid, List, Processor, Prefetch, Described,
+        SameLinkName, SameLinkNameHeld
     ];
 }
 

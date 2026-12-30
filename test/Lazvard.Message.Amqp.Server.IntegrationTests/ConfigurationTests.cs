@@ -49,6 +49,27 @@ public sealed class ConfigurationTests : IDisposable
         Assert.Equal(50, result.Value.Topics.Single().Subscriptions.Single().MaxDeliveryCount);
     }
 
+    [Fact]
+    public async Task WriteAndRead_KeepsRequiresSession()
+    {
+        var path = Path.Combine(folder, "config.toml");
+        await Configuration.WriteAsync(new CliConfig
+        {
+            Topics =
+            [
+                new TopicConfig("q", [new TopicSubscriptionConfig("") { RequiresSession = true }]),
+                new TopicConfig("t", [new TopicSubscriptionConfig("a") { RequiresSession = true }, new TopicSubscriptionConfig("b")]),
+            ],
+        }, path);
+
+        var result = Configuration.Read(path);
+
+        Assert.True(result.IsSuccess, result.Error);
+        Assert.Equal(
+            [("q/", true), ("t/a", true), ("t/b", false)],
+            result.Value.Topics.SelectMany(x => x.Subscriptions).Select(x => (x.FullName, x.RequiresSession)).Order());
+    }
+
     [Theory]
     [InlineData("[Server\nIP = \"x", "line 1")]
     [InlineData("[Server]\nPort = \"x\"", "'Port' should be an integer")]
@@ -64,6 +85,7 @@ public sealed class ConfigurationTests : IDisposable
     [InlineData("[[Queues]]\nName = \"q\"\nLockDuration = \"abc\"", "'abc' is not a valid LockDuration")]
     [InlineData("[[Queues]]\nName = \"q\"\nLockDuration = \"PT0S\"", "'PT0S' is not a valid LockDuration")]
     [InlineData("[[Queues]]\nName = \"q\"\nMaxDeliveryCount = 0", "'MaxDeliveryCount' should be an integer")]
+    [InlineData("[[Queues]]\nName = \"q\"\nRequiresSession = 1", "'RequiresSession' should be true or false")]
     [InlineData("[[Topics]]\nName = \"t\"\n[[Topics.Subscriptions]]\nName = \"s\"\nLockDuration = \"abc\"", "'abc' is not a valid LockDuration")]
     [InlineData("[[Topics]]\nName = \"t\"\n[[Topics.Subscriptions]]\nName = \"s\"\n[[Topics.Subscriptions]]\nName = \"S\"", "is duplicated")]
     public void Read_InvalidConfig_ReturnsTheError(string content, string error)
