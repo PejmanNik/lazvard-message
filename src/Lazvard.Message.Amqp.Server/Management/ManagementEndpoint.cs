@@ -19,12 +19,12 @@ internal sealed class ManagementEndpoint
 
     /// <param name="queue">The queue that the clients receive from, or null for a topic</param>
     /// <param name="target">The entity that the clients send to, or null for a subscription or a dead-letter queue</param>
-    public ManagementEndpoint(string name, ISessionMessageQueue? queue, IMessageTarget? target, ILoggerFactory loggerFactory)
+    public ManagementEndpoint(string name, IMessageQueue? queue, IMessageTarget? target, ILoggerFactory loggerFactory)
     {
         this.name = name;
         logger = loggerFactory.CreateLogger<ManagementEndpoint>();
 
-        var sessionQueue = queue is { RequiresSession: true } ? queue : null;
+        var sessionQueue = queue as ISessionMessageQueue;
         messages = queue is null ? null : new MessageOperations(queue, sessionQueue);
         sessions = sessionQueue is null ? null : new SessionOperations(sessionQueue);
         schedule = target is null ? null : new ScheduleOperations(target);

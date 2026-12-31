@@ -10,7 +10,7 @@ public class AllocationTests
     private const int count = 1000;
     private const string link = "link";
 
-    private readonly MessageQueue queue = new(
+    private readonly SharedMessageQueue queue = new(
         "sub",
         new QueueConfig("sub") { MaxDeliveryCount = int.MaxValue },
         CancellationToken.None,

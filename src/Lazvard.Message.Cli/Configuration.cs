@@ -154,6 +154,16 @@ public sealed class Configuration
                 Value = config.LockDuration.ToString(),
                 Comment = "ISO 8601 lock duration for the subscription. The default value is 1 minute"
             },
+            [nameof(MessageEntityConfig.TimeToLive)] = new TomlString
+            {
+                Value = config.TimeToLive.ToString(),
+                Comment = "ISO 8601 maximum time to live of the messages. The default value is 14 days"
+            },
+            [nameof(MessageEntityConfig.DeadLetteringOnMessageExpiration)] = new TomlBoolean
+            {
+                Value = config.DeadLetteringOnMessageExpiration,
+                Comment = "Move the expired messages to the dead-letter queue instead of dropping them. The default value is false"
+            },
             [nameof(MessageEntityConfig.RequiresSession)] = new TomlBoolean
             {
                 Value = config.RequiresSession,
@@ -276,13 +286,10 @@ public sealed class Configuration
     /// <param name="config">It has the default values of the settings that are missing</param>
     private static T ReadEntity<T>(TomlNode node, T config) where T : MessageEntityConfig
     {
-        var lockDurationText = ReadString(node, nameof(MessageEntityConfig.LockDuration), config.LockDuration.ToString());
-        if (!Duration.TryParse(lockDurationText, out var lockDuration) || lockDuration.ToTimeSpan() <= TimeSpan.Zero)
-        {
-            throw new FormatException($"'{lockDurationText}' is not a valid {nameof(MessageEntityConfig.LockDuration)}, it should be a positive ISO 8601 duration like PT1M");
-        }
-
-        config.LockDuration = lockDuration;
+        config.LockDuration = ReadDuration(node, nameof(MessageEntityConfig.LockDuration), config.LockDuration);
+        config.TimeToLive = ReadDuration(node, nameof(MessageEntityConfig.TimeToLive), config.TimeToLive);
+        config.DeadLetteringOnMessageExpiration = ReadBoolean(
+            node, nameof(MessageEntityConfig.DeadLetteringOnMessageExpiration), config.DeadLetteringOnMessageExpiration);
         config.MaxDeliveryCount = (int)ReadInteger(node, nameof(MessageEntityConfig.MaxDeliveryCount), config.MaxDeliveryCount, 1, int.MaxValue);
         config.RequiresSession = ReadBoolean(node, nameof(MessageEntityConfig.RequiresSession), config.RequiresSession);
 
@@ -314,6 +321,15 @@ public sealed class Configuration
         return node[key].IsString
             ? node[key].AsString.Value
             : throw new FormatException($"'{key}' should be a string");
+    }
+
+    private static Duration ReadDuration(TomlNode node, string key, Duration defaultValue)
+    {
+        var text = ReadString(node, key, defaultValue.ToString());
+
+        return Duration.TryParse(text, out var duration) && duration.ToTimeSpan() > TimeSpan.Zero
+            ? duration
+            : throw new FormatException($"'{text}' is not a valid {key}, it should be a positive ISO 8601 duration like PT1M");
     }
 
     private static LogLevel ReadLogLevel(TomlNode node, string key, LogLevel defaultValue)

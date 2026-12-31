@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - "*"
+      - "v*"
   workflow_dispatch:
 
 jobs:
@@ -23,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      VERSION: 0.0.0-dev
     strategy:
       matrix:
         rid: [win-x64, win-arm64, linux-x64, linux-arm, osx-arm64]
@@ -33,8 +35,12 @@ jobs:
         with:
           dotnet-version: "11.x"
 
+      - name: get version from tag
+        if: ${{ github.ref_type == 'tag' }}
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
       - name: publish app for ${{ matrix.rid }}
-        run: dotnet publish src/Lazvard.Message.Cli -r ${{ matrix.rid }} -c Release -o ./publish /p:DebugType=None /p:DebugSymbols=false
+        run: dotnet publish src/Lazvard.Message.Cli -r ${{ matrix.rid }} -c Release -o ./publish -p:Version=$VERSION /p:DebugType=None /p:DebugSymbols=false
 
       - name: upload artifact
         uses: actions/upload-artifact@v7
@@ -61,6 +67,8 @@ jobs:
 
   nuget:
     needs: test
+    # without a tag there is no version to publish
+    if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
     name: Nuget Push
     environment: Production
@@ -72,8 +80,12 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "11.x"
+      - name: get version from tag
+        if: ${{ github.ref_type == 'tag' }}
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
       - name: build app
-        run: dotnet build src/Lazvard.Message.Amqp.Server -c Release -o ./publish/
+        run: dotnet build src/Lazvard.Message.Amqp.Server -c Release -o ./publish/ -p:Version=$VERSION
 
       - name: Log in to NuGet
         id: login
@@ -92,8 +104,14 @@ jobs:
       contents: read
       attestations: write
       packages: write
+    env:
+      VERSION: 0.0.0-dev
     steps:
       - uses: actions/checkout@v7
+      - name: get version from tag
+        if: ${{ github.ref_type == 'tag' }}
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
       - name: Log in to Docker Hub
         uses: docker/login-action@v4
         with:
@@ -113,6 +131,8 @@ jobs:
           context: .
           file: ./Containerfile
           push: true
+          build-args: |
+            VERSION=${{ env.VERSION }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 

@@ -10,9 +10,9 @@ public class ConsumerTests
         SettleType = settleMode,
     });
 
-    private static async Task<(MessageQueue, AmqpMessage)> CreateQueueAsync()
+    private static async Task<(SharedMessageQueue, AmqpMessage)> CreateQueueAsync()
     {
-        var queue = new MessageQueue("sub", new QueueConfig("sub"), CancellationToken.None, null, NullLoggerFactory.Instance);
+        var queue = new SharedMessageQueue("sub", new QueueConfig("sub"), CancellationToken.None, null, NullLoggerFactory.Instance);
         queue.Enqueue(AmqpMessage.Create(new AmqpValue { Value = "body" }));
 
         return (queue, await queue.DequeueAsync());

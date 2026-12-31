@@ -16,7 +16,7 @@ public sealed class Subscription : ISubscription
     private const int maxProcessThreads = 3;
 
     private readonly string name;
-    private readonly IMessageQueue messageQueue;
+    private readonly ISharedMessageQueue messageQueue;
     private readonly ConsumerFactory consumerFactory;
     private readonly ILogger logger;
     private readonly CancellationToken stopToken;
@@ -28,7 +28,7 @@ public sealed class Subscription : ISubscription
 
     public Subscription(
         string name,
-        IMessageQueue messageQueue,
+        ISharedMessageQueue messageQueue,
         ConsumerFactory consumerFactory,
         ILoggerFactory loggerFactory,
         CancellationToken stopToken)

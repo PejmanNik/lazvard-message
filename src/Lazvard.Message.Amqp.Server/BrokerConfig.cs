@@ -10,7 +10,20 @@ public abstract class MessageEntityConfig(string name)
     public string Name { get; set; } = name;
     public Duration LockDuration { get; set; } = Duration.FromMinutes(1);
     public int MaxDeliveryCount { get; set; } = 50;
+    /// <summary>
+    /// The time to live of the messages, a message can only have a shorter one
+    /// </summary>
     public Duration TimeToLive { get; set; } = Duration.FromDays(14);
+
+    /// <summary>
+    /// Move the expired messages to the dead-letter queue instead of dropping them
+    /// </summary>
+    public bool DeadLetteringOnMessageExpiration { get; set; }
+
+    /// <summary>
+    /// It's false for the dead-letter queues, their messages stay until they are received
+    /// </summary>
+    internal bool HasExpiration { get; init; } = true;
 
     /// <summary>
     /// Only the messages with a session id are accepted, and they can only be received by the session receivers

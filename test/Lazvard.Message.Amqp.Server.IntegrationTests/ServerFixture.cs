@@ -29,7 +29,11 @@ internal sealed class ServerFixture : IDisposable
                     MaxDeliveryCount = 2,
                     LockDuration = Duration.FromSeconds(x == SessionQueues.Expiration ? 1u : 60u),
                 }),
-                .. IsolatedQueues.All.Select(x => new QueueConfig(x) { MaxDeliveryCount = 2 })
+                .. IsolatedQueues.All.Select(x => new QueueConfig(x)
+                {
+                    MaxDeliveryCount = 2,
+                    DeadLetteringOnMessageExpiration = IsolatedQueues.DeadletteringOnExpiration.Contains(x),
+                })
             ],
         Topics =
             [
@@ -51,6 +55,15 @@ internal sealed class ServerFixture : IDisposable
                 {
                     new TopicSubscriptionConfig("Sessions") { RequiresSession = true },
                     new TopicSubscriptionConfig("Plain")
+                }),
+                new TopicConfig("ExpirationTopic", new []
+                {
+                    new TopicSubscriptionConfig("Short")
+                    {
+                        TimeToLive = Duration.FromMinutes(1),
+                        DeadLetteringOnMessageExpiration = true,
+                    },
+                    new TopicSubscriptionConfig("Long")
                 }),
                 new TopicConfig("ScheduledTopic", new []
                 {
@@ -118,13 +131,23 @@ internal static class IsolatedQueues
     public const string ScheduleCancel = nameof(ScheduleCancel);
     public const string SchedulePast = nameof(SchedulePast);
     public const string ScheduleParallel = nameof(ScheduleParallel);
+    public const string ManyLinks = nameof(ManyLinks);
+    public const string ExpirationDrop = nameof(ExpirationDrop);
+    public const string ExpirationDeadLetter = nameof(ExpirationDeadLetter);
+    public const string ExpirationLocked = nameof(ExpirationLocked);
+    public const string ExpirationDeferred = nameof(ExpirationDeferred);
+    public const string ExpirationSystemClock = nameof(ExpirationSystemClock);
+
+    public static readonly string[] DeadletteringOnExpiration =
+        [ExpirationDeadLetter, ExpirationLocked, ExpirationDeferred, ExpirationSystemClock];
 
     public static readonly string[] All =
     [
         Peek, PeekFrom, Renew, Defer, PartialDefer, DeadLetter, DeadLetterPeek, DeadLetterReason, DeadLetterDeferred,
         MaxDelivery, ReplyTo, Batch, MixedCase, Nested, Credit, ReceiveAndDelete, SharedIdentifier,
         ModifiedProperties, TimeToLive, Prefetch, LargeBody, Protocol,
-        Schedule, ScheduleSend, ScheduleCancel, SchedulePast, ScheduleParallel
+        Schedule, ScheduleSend, ScheduleCancel, SchedulePast, ScheduleParallel,
+        ManyLinks, ExpirationDrop, .. DeadletteringOnExpiration
     ];
 }
 
@@ -152,13 +175,14 @@ internal static class SessionQueues
     public const string Prefetch = "SessionPrefetch";
     public const string Described = "SessionDescribed";
     public const string Schedule = "SessionSchedule";
+    public const string MessageExpiration = "SessionMessageExpiration";
     public const string SameLinkName = "SessionSameLinkName";
     public const string SameLinkNameHeld = "SessionSameLinkNameHeld";
 
     public static readonly string[] All =
     [
         Order, Next, Wait, Cancel, Timeout, Locked, Close, Expiration, State, Defer, Peek, DeadLetter,
-        ReceiveAndDelete, Invalid, List, Processor, Prefetch, Described, Schedule,
+        ReceiveAndDelete, Invalid, List, Processor, Prefetch, Described, Schedule, MessageExpiration,
         SameLinkName, SameLinkNameHeld
     ];
 }

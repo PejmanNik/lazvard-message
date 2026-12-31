@@ -36,6 +36,17 @@ public class AddressingTests
     }
 
     [Fact]
+    public async Task Connection_CanOpenManyLinks()
+    {
+        // each of them is authorized by a request, more than the initial credit of the link that receives them
+        for (var i = 0; i < 250; i++)
+        {
+            await using var receiver = client.CreateReceiver(IsolatedQueues.ManyLinks);
+            Assert.Null(await receiver.PeekMessageAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+    }
+
+    [Fact]
     public async Task Queue_RenewLock_ExtendsTheLock()
     {
         await SendAsync(IsolatedQueues.Renew, new ServiceBusMessage("a"));

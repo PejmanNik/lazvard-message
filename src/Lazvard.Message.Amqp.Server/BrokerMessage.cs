@@ -16,9 +16,11 @@ public sealed class BrokerMessage
     // the queue keeps the messages in a linked list, so it doesn't need to allocate a node for each of them
     internal BrokerMessage? Previous { get; set; }
     internal BrokerMessage? Next { get; set; }
-    internal bool IsAvailable { get; set; }
     // a scheduled message is replaced with a new one when it's due
     internal bool IsScheduled { get; init; }
+    internal DateTime ExpiresAt { get; init; } = DateTime.MaxValue;
+    internal static IComparer<BrokerMessage> SequenceNumberComparer { get; } =
+        Comparer<BrokerMessage>.Create((x, y) => x.SequenceNumber.CompareTo(y.SequenceNumber));
     // only the queues that require session set it
     internal MessageSession? Session { get; set; }
 

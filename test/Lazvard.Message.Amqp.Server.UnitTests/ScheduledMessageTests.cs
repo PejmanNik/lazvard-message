@@ -16,14 +16,14 @@ public class ScheduledMessageTests
 
     private DateTime UtcNow => timeProvider.GetUtcNow().UtcDateTime;
 
-    private MessageQueue CreateQueue(
-        IMessageQueue? deadletterQueue = null, bool requiresSession = false) => new(
-        "sub",
-        new QueueConfig("sub") { TimeToLive = Duration.FromHours(1), RequiresSession = requiresSession },
-        stopSource.Token,
-        deadletterQueue,
-        NullLoggerFactory.Instance,
-        timeProvider);
+    private SharedMessageQueue CreateQueue(uint timeToLiveHours = 1) =>
+        new("sub", CreateConfig(timeToLiveHours), stopSource.Token, null, NullLoggerFactory.Instance, timeProvider);
+
+    private SessionMessageQueue CreateSessionQueue(IMessageQueue? deadletterQueue = null) =>
+        new("sub", CreateConfig(requiresSession: true), stopSource.Token, deadletterQueue, NullLoggerFactory.Instance, timeProvider);
+
+    private static QueueConfig CreateConfig(uint timeToLiveHours = 1, bool requiresSession = false) =>
+        new("sub") { TimeToLive = Duration.FromHours(timeToLiveHours), RequiresSession = requiresSession };
 
     private Topic CreateTopic(params IMessageTarget[] subscriptions) =>
         new("topic", subscriptions, NullLoggerFactory.Instance, timeProvider, stopSource.Token);
@@ -77,7 +77,8 @@ public class ScheduledMessageTests
     [Fact]
     public void Enqueue_Scheduled_AreEnqueuedInTheOrderOfTheirTime()
     {
-        using var queue = CreateQueue();
+        // long enough to keep the first ones until the last one is due
+        using var queue = CreateQueue(timeToLiveHours: 24 * 7);
         queue.Enqueue(CreateMessage("last", TimeSpan.FromDays(3)));
         queue.Enqueue(CreateMessage("second", delay));
         queue.Enqueue(CreateMessage("third", delay));
@@ -127,7 +128,7 @@ public class ScheduledMessageTests
     [Fact]
     public async Task Scheduled_BelongsToItsSessionOnlyWhenItIsDue()
     {
-        using var queue = CreateQueue(requiresSession: true);
+        using var queue = CreateSessionQueue();
         queue.Enqueue(CreateMessage("a", delay, "session"));
 
         Assert.Empty(queue.GetSessionIds());
@@ -148,7 +149,7 @@ public class ScheduledMessageTests
     public void Scheduled_WithoutSession_IsDeadletteredWhenItIsDue()
     {
         using var deadletterQueue = CreateQueue();
-        using var queue = CreateQueue(deadletterQueue, requiresSession: true);
+        using var queue = CreateSessionQueue(deadletterQueue);
         queue.Enqueue(CreateMessage("a", delay));
         Assert.Empty(deadletterQueue.Peek(1, null));
 
@@ -198,7 +199,7 @@ public class ScheduledMessageTests
     public void Topic_EnqueueFails_TheOtherMessagesAreStillSent()
     {
         // it doesn't have a dead-letter queue, so it can't accept a message without a session
-        using var subscription = CreateQueue(requiresSession: true);
+        using var subscription = CreateSessionQueue();
         using var topic = CreateTopic(subscription);
         topic.Enqueue(CreateMessage("a", delay));
         topic.Enqueue(CreateMessage("b", delay, "session"));
