@@ -174,7 +174,7 @@ public sealed class Configuration
 
     public static CliConfig CreateDefaultConfig()
     {
-       return new CliConfig
+        return new CliConfig
         {
             Queues = [new QueueConfig("queue-1")],
             Topics =

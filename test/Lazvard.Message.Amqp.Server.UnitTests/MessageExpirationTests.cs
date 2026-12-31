@@ -33,13 +33,13 @@ public class MessageExpirationTests
 
     private static QueueConfig CreateConfig(
         bool isDeadlettering = true, int maxDeliveryCount = 10, bool requiresSession = false) => new("sub")
-    {
-        LockDuration = Duration.FromSeconds((uint)lockDuration.TotalSeconds),
-        TimeToLive = Duration.FromSeconds((uint)queueTimeToLive.TotalSeconds),
-        DeadLetteringOnMessageExpiration = isDeadlettering,
-        MaxDeliveryCount = maxDeliveryCount,
-        RequiresSession = requiresSession,
-    };
+        {
+            LockDuration = Duration.FromSeconds((uint)lockDuration.TotalSeconds),
+            TimeToLive = Duration.FromSeconds((uint)queueTimeToLive.TotalSeconds),
+            DeadLetteringOnMessageExpiration = isDeadlettering,
+            MaxDeliveryCount = maxDeliveryCount,
+            RequiresSession = requiresSession,
+        };
 
     private static AmqpMessage CreateMessage(TimeSpan? timeToLive = null, string? sessionId = null)
     {

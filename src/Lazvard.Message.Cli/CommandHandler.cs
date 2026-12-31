@@ -14,17 +14,21 @@ public static class CommandHandler
 
         var initConfigOption = new Option<bool>("--init-config", "-ic")
         {
-            Description = "Create config file", Required = true, DefaultValueFactory = (_) => true
+            Description = "Create config file",
+            Required = true,
+            DefaultValueFactory = (_) => true
         };
 
         var silentOption = new Option<bool>("--silent", "-s")
         {
-            Description = "Suppress all user input prompt", Required = false,
+            Description = "Suppress all user input prompt",
+            Required = false,
         };
 
         var configOption = new Option<string?>("--config", "-c")
         {
-            Description = "The TOML config file path", Required = false,
+            Description = "The TOML config file path",
+            Required = false,
         };
 
         rootCommand.Options.Add(configOption);
@@ -67,7 +71,8 @@ public static class CommandHandler
             new Panel(
                 $"ConnectionString: {BuildConnectionString(config)}")
             {
-                Border = BoxBorder.Double, Padding = new Padding(1, 1, 1, 1)
+                Border = BoxBorder.Double,
+                Padding = new Padding(1, 1, 1, 1)
             };
         AnsiConsole.Write(connectionStringPanel);
         AnsiConsole.WriteLine();
