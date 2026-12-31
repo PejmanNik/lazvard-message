@@ -15,7 +15,7 @@ public sealed class CbsNode : Node
 
     public override void OnAttachReceivingLink(ReceivingAmqpLink link)
     {
-        link.RegisterMessageListener(OnMessage);
+        link.RegisterMessageListener(message => OnMessage(link, message));
         link.SetTotalLinkCredit(100u, true, true);
     }
 
@@ -44,12 +44,14 @@ public sealed class CbsNode : Node
         }
     }
 
-    void OnMessage(AmqpMessage message)
+    void OnMessage(ReceivingAmqpLink link, AmqpMessage message)
     {
         var replayTo = message.Properties?.ReplyTo;
         if (replayTo == null || !senders.TryGetValue(replayTo, out var sender))
         {
             logger.LogError("can't find the replayTo link with address {ReplyTo} in {Name}", replayTo, Name);
+            link.RejectMessage(message, new AmqpException(AmqpErrorCode.NotAllowed,
+                $"Can't find the reply link with address '{replayTo}'"));
             return;
         }
 
@@ -58,6 +60,8 @@ public sealed class CbsNode : Node
         response.Properties.CorrelationId = message.Properties?.MessageId;
         response.Settled = true;
 
+        // the link gets its credit back only when the message is settled
+        link.AcceptMessage(message, true);
         sender.SendMessageNoWait(response, AmqpConstants.EmptyBinary, AmqpConstants.NullBinary);
     }
 }

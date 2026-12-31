@@ -1,4 +1,5 @@
-﻿using Lazvard.Message.Amqp.Server.Helpers;
+﻿using Iso8601DurationHelper;
+using Lazvard.Message.Amqp.Server.Helpers;
 using Lazvard.Message.Cli;
 
 namespace Lazvard.Message.Amqp.Server.IntegrationTests;
@@ -76,6 +77,29 @@ public sealed class ConfigurationTests : IDisposable
     }
 
     [Fact]
+    public async Task WriteAndRead_KeepsTheExpirationSettings()
+    {
+        var path = Path.Combine(folder, "config.toml");
+        await Configuration.WriteAsync(new CliConfig
+        {
+            Queues =
+            [
+                new QueueConfig("q") { TimeToLive = Duration.FromHours(1), DeadLetteringOnMessageExpiration = true },
+                new QueueConfig("default"),
+            ],
+            Topics = [new TopicConfig("t", [new TopicSubscriptionConfig("s") { TimeToLive = Duration.FromDays(1) }])],
+        }, path);
+
+        var result = Configuration.Read(path);
+
+        Assert.True(result.IsSuccess, result.Error);
+        Assert.Equal(
+            [(TimeSpan.FromHours(1), true), (TimeSpan.FromDays(14), false)],
+            result.Value.Queues.Select(x => (x.TimeToLive.ToTimeSpan(), x.DeadLetteringOnMessageExpiration)));
+        Assert.Equal(TimeSpan.FromDays(1), result.Value.Topics.Single().Subscriptions.Single().TimeToLive.ToTimeSpan());
+    }
+
+    [Fact]
     public void TopicConfig_SubscriptionWithoutName_Fails()
     {
         Assert.Throws<ArgumentException>(() => new TopicConfig("t", [new TopicSubscriptionConfig("")]));
@@ -95,6 +119,8 @@ public sealed class ConfigurationTests : IDisposable
     [InlineData("[[Queues]]\nName = \"q\"\n[[Topics]]\nName = \"Q\"", "is duplicated")]
     [InlineData("[[Queues]]\nName = \"q\"\nLockDuration = \"abc\"", "'abc' is not a valid LockDuration")]
     [InlineData("[[Queues]]\nName = \"q\"\nLockDuration = \"PT0S\"", "'PT0S' is not a valid LockDuration")]
+    [InlineData("[[Queues]]\nName = \"q\"\nTimeToLive = \"PT0S\"", "'PT0S' is not a valid TimeToLive")]
+    [InlineData("[[Queues]]\nName = \"q\"\nDeadLetteringOnMessageExpiration = 1", "'DeadLetteringOnMessageExpiration' should be true or false")]
     [InlineData("[[Queues]]\nName = \"q\"\nMaxDeliveryCount = 0", "'MaxDeliveryCount' should be an integer")]
     [InlineData("[[Queues]]\nName = \"q\"\nRequiresSession = 1", "'RequiresSession' should be true or false")]
     [InlineData("[[Topics]]\nName = \"t\"\n[[Topics.Subscriptions]]\nName = \"s\"\nLockDuration = \"abc\"", "'abc' is not a valid LockDuration")]

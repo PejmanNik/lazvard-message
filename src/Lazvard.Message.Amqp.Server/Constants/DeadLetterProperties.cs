@@ -7,6 +7,7 @@ internal static class DeadLetterProperties
     public const string Reason = "DeadLetterReason";
     public const string ErrorDescription = "DeadLetterErrorDescription";
     public const string MaxDeliveryCountExceeded = "MaxDeliveryCountExceeded";
+    public const string Expired = "TTLExpiredException";
     public const string SessionIdIsNull = "Session ID is null.";
 
     /// <summary>

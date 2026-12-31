@@ -60,7 +60,7 @@ public partial class Broker
         AmqpConnection? connection = null;
         try
         {
-            logger.LogTrace("accept new connecting from {Remote}/{Id}", 
+            logger.LogTrace("accept new connecting from {Remote}/{Id}",
                 args.Transport.RemoteEndPoint, args.Transport.Identifier);
 
             connection = this.CreateConnection(

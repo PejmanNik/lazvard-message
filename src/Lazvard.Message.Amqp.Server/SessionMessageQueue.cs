@@ -3,48 +3,9 @@ using Lazvard.Message.Amqp.Server.Constants;
 namespace Lazvard.Message.Amqp.Server;
 
 /// <summary>
-/// A queue that delivers the messages of each session in order, to the only link that holds the lock of the session.
-/// The session operations are only valid when <see cref="IMessageTarget.RequiresSession"/> is true.
-/// The link names should be unique among all of the connections, a link can only hold or wait for one session
+/// Delivers the messages of each session in order, to the only link that holds the lock of the session.
 /// </summary>
-public interface ISessionMessageQueue : IMessageQueue
-{
-    /// <summary>
-    /// Lock the session, even if it doesn't have any messages yet
-    /// </summary>
-    Result<SessionLock> TryAcceptSession(string sessionId, string linkName);
-
-    /// <summary>
-    /// Wait for a session that is not locked and has an available message
-    /// </summary>
-    Task<Result<SessionLock>> AcceptNextSessionAsync(string linkName, TimeSpan timeout, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Release the session and its messages, it doesn't count as a delivery for the messages that are not settled
-    /// </summary>
-    void ReleaseSession(SessionLock sessionLock);
-
-    /// <summary>
-    /// Get the available message of the session with the lowest sequence number, it stays available until it's locked
-    /// </summary>
-    Result<AmqpMessage> TryGetNext(SessionLock sessionLock);
-
-    bool IsSessionLocked(string linkName);
-
-    Result<DateTime> TryRenewSessionLock(string sessionId, string linkName);
-
-    Result<SessionState> TryGetSessionState(string sessionId, string linkName);
-
-    bool TrySetSessionState(string sessionId, string linkName, SessionState state);
-
-    /// <param name="stateUpdatedAfter">
-    /// Only return the sessions that their state is updated after this time,
-    /// otherwise return all of the sessions with a state or an active message
-    /// </param>
-    IReadOnlyList<string> GetSessionIds(DateTime? stateUpdatedAfter = null);
-}
-
-public sealed partial class MessageQueue
+public sealed class SessionMessageQueue : MessageQueue, ISessionMessageQueue
 {
     private sealed record SessionWaiter(string LinkName, TaskCompletionSource<SessionLock> Source);
 
@@ -55,7 +16,26 @@ public sealed partial class MessageQueue
     private readonly Dictionary<string, SessionLock> sessionLocks = [];
     private readonly LinkedList<SessionWaiter> sessionWaiters = [];
 
-    public bool RequiresSession { get; }
+    /// <inheritdoc/>
+    public SessionMessageQueue(
+        string name,
+        MessageEntityConfig config,
+        CancellationToken stopToken,
+        IMessageQueue? deadletterQueue,
+        ILoggerFactory loggerFactory,
+        TimeProvider? timeProvider = null)
+        : base(name, config, stopToken, deadletterQueue, loggerFactory, timeProvider)
+    {
+    }
+
+    public override bool RequiresSession => true;
+
+    private protected override long AddActive(AmqpMessage storedMessage, DateTime expiresAt)
+    {
+        return storedMessage.Properties.GroupId is null
+            ? DeadletterWithoutSession(storedMessage)
+            : base.AddActive(storedMessage, expiresAt);
+    }
 
     private long DeadletterWithoutSession(AmqpMessage message)
     {
@@ -64,12 +44,8 @@ public sealed partial class MessageQueue
             throw new InvalidOperationException($"The message doesn't have a session id, but it's required by '{name}'.");
         }
 
-        message.SetApplicationProperties(DeadLetterProperties.AddTo(
-            null,
-            DeadLetterProperties.SessionIdIsNull,
-            "Session enabled entity doesn't allow a message whose session identifier is null."));
-
-        return deadletterQueue.Enqueue(message);
+        return EnqueueToDeadletter(message, deadletterQueue, DeadLetterProperties.SessionIdIsNull,
+            "Session enabled entity doesn't allow a message whose session identifier is null.");
     }
 
     private MessageSession GetOrAddSession(string sessionId)
@@ -88,25 +64,30 @@ public sealed partial class MessageQueue
         if (session.IsUnused) sessions.Remove(session.Id);
     }
 
-    private void AddToSession(BrokerMessage item)
-    {
-        item.Session = GetOrAddSession(item.Message.Properties.GroupId);
-        item.Session.MessageCount++;
-    }
+    private protected override void OnAdded(BrokerMessage item) => GetOrAddSession(item.Message.Properties.GroupId).Add(item);
 
-    private void RemoveFromSession(BrokerMessage item)
+    private protected override void OnRemoved(BrokerMessage item)
     {
-        var session = item.Session!;
-        session.MessageCount--;
+        // a scheduled message doesn't belong to its session yet
+        if (item.Session is not { } session) return;
+
+        session.Remove(item);
         RemoveIfUnused(session);
     }
 
-    private void MakeAvailableInSession(BrokerMessage item, MessageSession session)
+    private protected override void MakeAvailable(BrokerMessage item)
     {
-        session.AddAvailable(item);
+        var session = GetSession(item);
+        if (!session.TryMakeAvailable(item)) return;
 
         if (session.Lock is not null) session.Lock.Signal();
         else OfferToWaiters(session);
+    }
+
+    private static MessageSession GetSession(BrokerMessage item)
+    {
+        return item.Session
+            ?? throw new InvalidOperationException($"The message {item.SequenceNumber} doesn't belong to a session.");
     }
 
     /// <summary>
@@ -124,14 +105,32 @@ public sealed partial class MessageQueue
         return GetSession(linkName) is { } session && session.Id == sessionId ? session : null;
     }
 
-    private bool CanLock(BrokerMessage item, string linkName)
+    private protected override bool CanLock(BrokerMessage item, string linkName) =>
+        GetSession(item) == GetSession(linkName);
+
+    // the messages are locked as long as the session is
+    private protected override DateTime GetLockExpiry(BrokerMessage item) =>
+        GetSession(item).Lock?.LockedUntil ?? NewLockExpiry;
+
+    private protected override void OnLocked(BrokerMessage item) => GetSession(item).AddLocked(item);
+
+    public override bool IsLocked(Guid lockToken, string linkName)
     {
-        return item.Session is null || item.Session == GetSession(linkName);
+        lock (syncLock)
+        {
+            return GetSession(linkName)?.IsLocked(lockToken) == true;
+        }
     }
+
+    private protected override Result<BrokerMessage> TryRemoveLock(Guid lockToken, string linkName) =>
+        GetSession(linkName)?.TryRemoveLocked(lockToken) ?? Result.Fail();
+
+    // the lock of the session should be renewed instead
+    public override Result<DateTime> TryRenewLocks(ReadOnlySpan<Guid> lockTokens, string linkName) => Result.Fail();
 
     private SessionLock LockSession(MessageSession session, string linkName)
     {
-        var sessionLock = new SessionLock(session, linkName, UtcNow + lockDuration);
+        var sessionLock = new SessionLock(session, linkName, NewLockExpiry);
         session.Lock = sessionLock;
         sessionLocks[linkName] = sessionLock;
         sessionLock.Timer = timeProvider.CreateTimer(
@@ -190,9 +189,7 @@ public sealed partial class MessageQueue
         sessionLock.Timer?.Dispose();
 
         // release all of the messages before the session, otherwise the next holder can receive them out of order
-        var lockedItems = session.LockedItems.Values.ToArray();
-        session.LockedItems.Clear();
-        foreach (var item in lockedItems)
+        foreach (var item in session.RemoveAllLocked())
         {
             ReleaseMessage(item, isDeliveryCounted);
         }
@@ -204,7 +201,7 @@ public sealed partial class MessageQueue
         }
 
         RemoveIfUnused(session);
-        if (session.PeekAvailable() is not null) OfferToWaiters(session);
+        if (session.NextAvailable is not null) OfferToWaiters(session);
     }
 
     private void OfferToWaiters(MessageSession session)
@@ -277,7 +274,7 @@ public sealed partial class MessageQueue
         foreach (var session in sessions.Values)
         {
             if (session.Lock is null
-                && session.PeekAvailable() is { } item
+                && session.NextAvailable is { } item
                 && item.SequenceNumber < nextSequenceNumber)
             {
                 next = session;
@@ -294,7 +291,7 @@ public sealed partial class MessageQueue
         {
             return sessionLock.Session.Lock == sessionLock
                 && sessionLock.LockedUntil > UtcNow
-                && sessionLock.Session.PeekAvailable() is { } item
+                && sessionLock.Session.NextAvailable is { } item
                     ? item.Message
                     : Result.Fail();
         }
@@ -315,7 +312,7 @@ public sealed partial class MessageQueue
             if (GetSession(sessionId, linkName)?.Lock is not { } sessionLock) return Result.Fail();
 
             // the timer checks it again when it's due
-            sessionLock.LockedUntil = UtcNow + lockDuration;
+            sessionLock.LockedUntil = NewLockExpiry;
             return sessionLock.LockedUntil;
         }
     }
@@ -348,9 +345,12 @@ public sealed partial class MessageQueue
                 .Select(x => x.Id)
                 .ToHashSet();
 
-            for (var item = stateUpdatedAfter is null ? firstItem : null; item is not null; item = item.Next)
+            if (stateUpdatedAfter is null)
             {
-                if (!item.IsDeferred && !item.IsScheduled) sessionIds.Add(item.Session!.Id);
+                foreach (var item in messages.GetFrom(0))
+                {
+                    if (!item.IsDeferred && !item.IsScheduled) sessionIds.Add(item.Session!.Id);
+                }
             }
 
             // the clients read them page by page

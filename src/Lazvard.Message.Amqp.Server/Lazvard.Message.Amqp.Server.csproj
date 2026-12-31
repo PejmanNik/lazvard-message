@@ -15,7 +15,6 @@
     <Authors>Pejman Nikram</Authors>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryType>git</RepositoryType>
-    <Version>4.0.0</Version>
   </PropertyGroup>
 
   <ItemGroup>

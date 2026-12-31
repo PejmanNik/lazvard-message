@@ -16,7 +16,7 @@ public class MessageQueueTests
 
     private DateTime UtcNow => timeProvider.GetUtcNow().UtcDateTime;
 
-    private MessageQueue CreateQueue(IMessageQueue? deadletterQueue = null) => new(
+    private SharedMessageQueue CreateQueue(IMessageQueue? deadletterQueue = null) => new(
         "sub",
         new QueueConfig("sub")
         {
@@ -31,7 +31,7 @@ public class MessageQueueTests
 
     private static AmqpMessage CreateMessage() => AmqpMessage.Create(new AmqpValue { Value = "body" });
 
-    private static async Task<Guid> LockNextAsync(MessageQueue queue)
+    private static async Task<Guid> LockNextAsync(SharedMessageQueue queue)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var message = await queue.DequeueAsync(timeout.Token);

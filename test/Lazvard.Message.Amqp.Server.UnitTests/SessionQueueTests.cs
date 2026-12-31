@@ -11,18 +11,18 @@ public class SessionQueueTests
 
     private readonly FakeTimeProvider timeProvider = new();
 
-    private MessageQueue CreateQueue(IMessageQueue? deadletterQueue = null, bool requiresSession = true) => new(
-        "sub",
-        new QueueConfig("sub")
-        {
-            LockDuration = Duration.FromSeconds((uint)lockDuration.TotalSeconds),
-            MaxDeliveryCount = 2,
-            RequiresSession = requiresSession,
-        },
-        CancellationToken.None,
-        deadletterQueue,
-        NullLoggerFactory.Instance,
-        timeProvider);
+    private SessionMessageQueue CreateQueue(IMessageQueue? deadletterQueue = null) =>
+        new("sub", CreateConfig(requiresSession: true), CancellationToken.None, deadletterQueue, NullLoggerFactory.Instance, timeProvider);
+
+    private SharedMessageQueue CreateDeadletterQueue() =>
+        new("sub", CreateConfig(requiresSession: false), CancellationToken.None, null, NullLoggerFactory.Instance, timeProvider);
+
+    private static QueueConfig CreateConfig(bool requiresSession) => new("sub")
+    {
+        LockDuration = Duration.FromSeconds((uint)lockDuration.TotalSeconds),
+        MaxDeliveryCount = 2,
+        RequiresSession = requiresSession,
+    };
 
     private static AmqpMessage CreateMessage(string? sessionId)
     {
@@ -32,7 +32,7 @@ public class SessionQueueTests
         return message;
     }
 
-    private static (long SequenceNumber, Guid LockToken) LockNext(MessageQueue queue, SessionLock sessionLock)
+    private static (long SequenceNumber, Guid LockToken) LockNext(SessionMessageQueue queue, SessionLock sessionLock)
     {
         var message = queue.TryGetNext(sessionLock);
         Assert.True(message.IsSuccess);
@@ -41,6 +41,15 @@ public class SessionQueueTests
         Assert.True(locked.Value.TryGetLockToken(out var lockToken));
 
         return (locked.Value.GetSequenceNumber(), lockToken);
+    }
+
+    [Fact]
+    public void Create_ConfigOfTheOtherKind_Throws()
+    {
+        Assert.Throws<ArgumentException>("config", () => new SharedMessageQueue(
+            "sub", CreateConfig(requiresSession: true), CancellationToken.None, null, NullLoggerFactory.Instance));
+        Assert.Throws<ArgumentException>("config", () => new SessionMessageQueue(
+            "sub", CreateConfig(requiresSession: false), CancellationToken.None, null, NullLoggerFactory.Instance));
     }
 
     [Fact]
@@ -176,7 +185,7 @@ public class SessionQueueTests
     [Fact]
     public void Expiration_MaxDeliveryCountReached_DeadlettersTheMessage()
     {
-        using var deadletterQueue = CreateQueue(requiresSession: false);
+        using var deadletterQueue = CreateDeadletterQueue();
         using var queue = CreateQueue(deadletterQueue);
         queue.Enqueue(CreateMessage("a"));
 
@@ -194,7 +203,7 @@ public class SessionQueueTests
     [Fact]
     public void Enqueue_WithoutSession_DeadlettersTheMessage()
     {
-        using var deadletterQueue = CreateQueue(requiresSession: false);
+        using var deadletterQueue = CreateDeadletterQueue();
         using var queue = CreateQueue(deadletterQueue);
         queue.Enqueue(CreateMessage(null));
 

@@ -69,6 +69,19 @@ As in Azure Service Bus, only the session receivers and processors can receive f
 
 The scheduled messages are supported in the queues and the topics without any configuration, both by scheduling them (`ScheduleMessageAsync`) and by sending them with a `ScheduledEnqueueTime`. As in Azure Service Bus, a scheduled message gets a new sequence number when it's enqueued, so the returned sequence number can only be used to cancel it before that. The scheduled messages of a topic are not visible in its subscriptions until they are enqueued.
 
+## Message Expiration
+
+A message expires when it's not received within its time to live, which starts when the message is enqueued. `TimeToLive` of the queue or the subscription is the default, and also the maximum, of the time to live of its messages. The expired messages are dropped, unless `DeadLetteringOnMessageExpiration` is enabled:
+
+```toml
+[[Queues]]
+Name = "orders"
+TimeToLive = "PT1H" # ISO 8601 duration, the default is 14 days
+DeadLetteringOnMessageExpiration = true # the default is false
+```
+
+As in Azure Service Bus, a locked message can still be settled after its expiration, but it expires as soon as its lock is released or lost. The deferred messages and the messages in the dead-letter queues don't expire. Unlike Azure Service Bus, which can remove the expired messages later, they are removed on time even if there is no active receiver.
+
 ## Different behavior
 
 In addition to the standard AMQP protocol, the simulator's behavior largely relies on reverse engineering the Azure Service Bus client library and test suite. As a result, it is possible to encounter varying behaviors between the simulator and the actual Service Bus. If you come across any inconsistency, please create an issue with a failed test case or at least provide a sample code illustrating the misbehavior.
@@ -79,7 +92,6 @@ While the primary goal of this project is to simulate all Azure Service Bus beha
 
 - Transactions
 - Duplicate detection
-- Messages Expiration
 - Topic filters and actions
 - Autoforwarding
 

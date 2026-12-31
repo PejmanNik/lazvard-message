@@ -53,7 +53,7 @@ public class NodeFactory
         {
             LockDuration = config.LockDuration,
             MaxDeliveryCount = config.MaxDeliveryCount,
-            TimeToLive = config.TimeToLive,
+            HasExpiration = false,
         };
         var deadletter = CreateEntity(deadletterName, deadletterConfig, null, isTarget: false);
 
@@ -62,12 +62,23 @@ public class NodeFactory
 
     private MessageEntity CreateEntity(string name, MessageEntityConfig config, MessageEntity? deadletter, bool isTarget)
     {
-        var queue = new MessageQueue(name, config, stopToken, deadletter?.Queue, loggerFactory, timeProvider);
-        ISubscription subscription = config.RequiresSession
-            ? new SessionSubscription(name, queue, consumerFactory, loggerFactory)
-            : new Subscription(name, queue, consumerFactory, loggerFactory, stopToken);
+        var (queue, subscription) = config.RequiresSession
+            ? CreateSessionQueue(name, config, deadletter?.Queue)
+            : CreateSharedQueue(name, config, deadletter?.Queue);
         var management = new ManagementEndpoint(name, queue, isTarget ? queue : null, loggerFactory);
 
         return new MessageEntity(queue, subscription, management, deadletter);
+    }
+
+    private (MessageQueue, ISubscription) CreateSharedQueue(string name, MessageEntityConfig config, MessageQueue? deadletterQueue)
+    {
+        var queue = new SharedMessageQueue(name, config, stopToken, deadletterQueue, loggerFactory, timeProvider);
+        return (queue, new Subscription(name, queue, consumerFactory, loggerFactory, stopToken));
+    }
+
+    private (MessageQueue, ISubscription) CreateSessionQueue(string name, MessageEntityConfig config, MessageQueue? deadletterQueue)
+    {
+        var queue = new SessionMessageQueue(name, config, stopToken, deadletterQueue, loggerFactory, timeProvider);
+        return (queue, new SessionSubscription(name, queue, consumerFactory, loggerFactory));
     }
 }

@@ -29,6 +29,9 @@ internal static partial class Log
     [LoggerMessage(LogLevel.Trace, "message {MessageSeqNo} in subscription {Subscription} with lock {LockId} expired and requeued")]
     public static partial void LockExpired(ILogger logger, long messageSeqNo, string subscription, Guid lockId);
 
+    [LoggerMessage(LogLevel.Trace, "message {MessageSeqNo} in subscription {Subscription} reached its time to live and is removed, dead-lettered: {IsDeadlettered}")]
+    public static partial void MessageExpired(ILogger logger, long messageSeqNo, string subscription, bool isDeadlettered);
+
     [LoggerMessage(LogLevel.Trace, "increase delivery count to {DeliveryCount} for message {MessageSeqNo} in subscription {Subscription}")]
     public static partial void DeliveryCountIncreased(ILogger logger, uint? deliveryCount, long messageSeqNo, string subscription);
 
