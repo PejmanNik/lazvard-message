@@ -227,11 +227,14 @@ public sealed class TestLoggerProvider : ILoggerProvider
 
         public bool IsEnabled(LogLevel logLevel)
         {
-            return true;
+            return logLevel >= LogLevel.Warning;
         }
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
+            // the log extension methods don't check it
+            if (!IsEnabled(logLevel)) return;
+
             DiagnosticMessage message = new DiagnosticMessage($"{TimeProvider.System.GetLocalNow():ss.fff} {formatter(state, exception)} {exception}");
             testOutputHelper.OnMessage(message);
         }
